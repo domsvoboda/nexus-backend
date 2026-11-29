@@ -3,6 +3,8 @@ import { createReadStream } from 'node:fs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { readBuildConfig } from '../source-contract.mjs';
+import { validateBackendCandidate } from './backend-provenance.mjs';
 
 // One candidate may carry several architectures (x86_64 and aarch64) of the
 // same component; every binary is bound with its checksum, source and metadata.
@@ -21,8 +23,9 @@ function validateContext(kind, context) {
       !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(context.repository ?? '') || !/^\d+$/.test(String(context.runId)))
     throw Error('Invalid candidate identity');
 }
+const prefixFor = kind => kind === 'backend' ? '(?:xodus-)?nexus-backend' : `xodus-nexus-${kind}`;
 function isBinary(kind, name) {
-  return kind === 'launcher' ? name.endsWith('.AppImage') : new RegExp(`^xodus-nexus-${kind}-[A-Za-z0-9._-]+-${ARCHES}\\.tar\\.xz$`).test(name);
+  return kind === 'launcher' ? name.endsWith('.AppImage') : new RegExp(`^${prefixFor(kind)}-[A-Za-z0-9._-]+-${ARCHES}\\.tar\\.xz$`).test(name);
 }
 function validateArchitectureSet(kind, binaries) {
   if (kind === 'runtime') {
@@ -33,11 +36,13 @@ function validateArchitectureSet(kind, binaries) {
   // multi-architecture builds must be one version with no duplicate targets.
   if (kind === 'launcher' && binaries.length === 1 && binaries[0] === 'Xodus-Nexus.AppImage') return;
   const pattern = kind === 'launcher' ? /^(Xodus-Nexus-\d+\.\d+\.\d+)-(x86_64|arm64)\.AppImage$/
-    : /^(xodus-nexus-backend-\d+\.\d+\.\d+-linux)-(x86_64|aarch64)\.tar\.xz$/;
+    : /^((?:xodus-)?nexus-backend-\d+\.\d+\.\d+-linux)-(x86_64|aarch64)\.tar\.xz$/;
   const entries = binaries.map(name => pattern.exec(name));
   if (!entries.length || entries.some(value => !value) || entries.length > 2 ||
       new Set(entries.map(value => value[1])).size !== 1 || new Set(entries.map(value => value[2])).size !== entries.length)
     throw Error('Candidate architectures must identify one version without duplicate or unknown targets');
+  if (kind === 'backend' && entries[0][1].startsWith('nexus-backend-') && (entries.length !== 1 || entries[0][2] !== 'x86_64'))
+    throw Error('Nexus backend candidates must contain Linux x86_64 only');
 }
 function checksumName(name) {
   return name.endsWith('.tar.xz') ? name.replace(/\.tar\.xz$/, '.sha512sum') : `${name}.sha512sum`;
@@ -58,7 +63,7 @@ export async function writeManifest(kind, directory, context) {
   const entries = await fs.readdir(directory);
   const binaries = entries.filter(name => isBinary(kind, name)).sort();
   validateArchitectureSet(kind, binaries);
-  const sources = entries.filter(name => new RegExp(`^xodus-nexus-${kind}-[A-Za-z0-9._-]+-source\\.tar\\.xz$`).test(name)).sort();
+  const sources = entries.filter(name => new RegExp(`^${prefixFor(kind)}-[A-Za-z0-9._-]+-source\\.tar\\.xz$`).test(name)).sort();
   const expectedSources = kind === 'launcher' ? [] : [...new Set(binaries.map(binary => sourceName(kind, binary)))].sort();
   if (binaries.length === 0 || sources.join('\n') !== expectedSources.join('\n')) throw Error('Expected one complete candidate per architecture');
   const files = [];
@@ -113,6 +118,14 @@ export async function verifyManifest(directory, expected = {}) {
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [mode, kind, directory] = process.argv.slice(2);
   if (mode !== 'write' || !directory) throw Error('Usage: artifact-manifest.mjs write launcher|runtime|backend DIRECTORY');
-  await writeManifest(kind, directory, { commit: process.env.GITHUB_SHA, repository: process.env.GITHUB_REPOSITORY,
-    ref: process.env.GITHUB_REF, runId: process.env.GITHUB_RUN_ID });
+  const context = { commit: process.env.GITHUB_SHA, repository: process.env.GITHUB_REPOSITORY,
+    ref: process.env.GITHUB_REF, runId: process.env.GITHUB_RUN_ID };
+  const candidate = await writeManifest(kind, directory, context);
+  if (kind === 'backend') {
+    const root = new URL('../../', import.meta.url);
+    const config = readBuildConfig(root);
+    if (context.repository !== config.repository || context.ref !== 'refs/heads/main') throw Error('Backend candidate must be built on official main');
+    const recipeHash = await digest(new URL('build-config.json', root), 'sha256');
+    await validateBackendCandidate(directory, candidate, config, context.commit, recipeHash);
+  }
 }

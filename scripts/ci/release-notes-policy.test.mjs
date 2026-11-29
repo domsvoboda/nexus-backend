@@ -28,10 +28,11 @@ test('invalid component or candidate selection is rejected', () => {
   assert.throws(() => releaseNotesRef('other', commit, approval));
   assert.throws(() => releaseNotesRef('launcher', 'main', approval));
 });
-test('backend display title is Xodus Nexus while tag and assets stay stable', () => {
+test('promotion uses validated channel and title without switching asset bytes', () => {
   const source = fs.readFileSync(new URL('./promote-candidate.mjs', import.meta.url), 'utf8');
-  assert.match(source, /const releaseTitle = `Xodus Nexus backend \$\{tag\.slice\('backend-v'\.length\)\}`;/);
-  assert.match(source, /const tag = `backend-v\$\{config\.version\}`;/);
+  assert.ok(source.includes('const { tag, title: releaseTitle, nexus } = backendDistribution(config);'));
+  assert.ok(source.includes('`repos/${repo}/immutable-releases`'));
+  assert.ok(source.includes("'--latest=false'"));
   assert.match(source, /path\.join\(directory, 'candidate\.json'\)/);
   assert.match(source, /'--target', run\.head_sha/);
   assert.match(source, /manifest\.files\.map\(file => path\.join\(directory, file\.name\)\)/);

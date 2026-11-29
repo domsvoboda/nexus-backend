@@ -1,17 +1,11 @@
-// Select an auditable backend source-check plan from the GitHub event payload.
-// Only an explicit [source-only] push HEAD commit message or pull request title
-// selects the noncompiling plan. Everything else keeps the normal full checks.
-//
-// Event text is read only from GITHUB_EVENT_PATH. It is never interpolated into
-// a workflow expression or a shell command, and only an allowlisted literal is
-// written to stdout for GITHUB_OUTPUT.
+// Run the noncompiling contracts and record whether the workflow also runs
+// native regressions. Ordinary CI uses the full plan, independent of Git text.
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 
 export const MODES = Object.freeze(['full', 'source-only']);
-export const SOURCE_ONLY_MARKER = '[source-only]';
 export const CONTRACT_DIRECTORY = 'scripts/ci';
 export const NATIVE_REGRESSION = 'scripts/test-backend.mjs';
 const CONTRACT_NAME = /^[a-z0-9._-]+\.test\.mjs$/;
@@ -59,37 +53,6 @@ export async function enumerateContractTests(root = repository) {
   return files;
 }
 
-// Mirrors the existing workflow convention: a push reads only the pushed HEAD
-// commit message, a pull request reads only its title. Any other event or a
-// missing value stays on the normal full plan, so only an explicit marker can
-// skip native coverage.
-export function resolveMode({eventName, headCommitMessage, pullRequestTitle} = {}) {
-  const marked = value => typeof value === 'string' && value.includes(SOURCE_ONLY_MARKER);
-  if (eventName === 'push') return marked(headCommitMessage) ? 'source-only' : 'full';
-  if (eventName === 'pull_request') return marked(pullRequestTitle) ? 'source-only' : 'full';
-  return 'full';
-}
-
-// Reads the runner-provided event payload without any shell interpolation. A
-// missing, unreadable or malformed context falls back to the normal full plan.
-export async function readEventContext({eventName = process.env.GITHUB_EVENT_NAME, eventPath = process.env.GITHUB_EVENT_PATH} = {}) {
-  const name = typeof eventName === 'string' ? eventName : '';
-  if (name !== 'push' && name !== 'pull_request') return {eventName: 'other'};
-  let payload;
-  try {
-    if (typeof eventPath !== 'string' || !eventPath) throw Error('Missing GITHUB_EVENT_PATH');
-    payload = JSON.parse(await fs.readFile(eventPath, 'utf8'));
-  } catch {
-    return {eventName: name};
-  }
-  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return {eventName: name};
-  return {
-    eventName: name,
-    headCommitMessage: payload.head_commit && typeof payload.head_commit.message === 'string' ? payload.head_commit.message : undefined,
-    pullRequestTitle: payload.pull_request && typeof payload.pull_request.title === 'string' ? payload.pull_request.title : undefined,
-  };
-}
-
 export async function buildPlan({mode, files, root = repository} = {}) {
   if (!MODES.includes(mode)) throw Error('Unsupported source-check mode: ' + String(mode));
   const available = Object.freeze(files ? [...files] : await enumerateContractTests(root));
@@ -126,7 +89,7 @@ export function planSummary(plan) {
   for (const file of plan.contracts) lines.push('  selected ' + file);
   if (plan.mode === 'source-only') {
     lines.push('Native regression NOT run and NOT passed: ' + plan.skippedNative.join(', '));
-    lines.push('Skipped for this explicit [source-only] run: Rust toolchain, native test libraries, Rust cache and account-free cargo regression tests.');
+    lines.push('This local source-only plan runs no account-free cargo regression tests.');
     lines.push('Native regression coverage remains unverified by this run.');
   } else {
     lines.push('Native regression selected for the following step: ' + plan.nativeRegression);
@@ -141,26 +104,10 @@ async function writeSummary(markdown) {
   await fs.appendFile(file, markdown.endsWith('\n') ? markdown : markdown + '\n');
 }
 
-export async function detectMode({eventName = process.env.GITHUB_EVENT_NAME, eventPath = process.env.GITHUB_EVENT_PATH} = {}) {
-  const context = await readEventContext({eventName, eventPath});
-  const mode = resolveMode(context);
-  if (!MODES.includes(mode)) throw Error('Refusing to emit an unsupported source-check mode');
-  return {mode, context};
-}
-
 async function main(argv) {
-  if (argv.length === 1 && argv[0] === '--detect-mode') {
-    const {mode, context} = await detectMode();
-    // Only this allowlisted literal reaches stdout, which the workflow appends
-    // to GITHUB_OUTPUT. The raw event text is never printed.
-    process.stdout.write('mode=' + mode + '\n');
-    process.stderr.write('Source-check mode selected from the CI event (' + context.eventName + '): ' + mode + '\n');
-    await writeSummary('Source-check mode selected from the CI event: ' + mode + '\n');
-    return 0;
-  }
   if (argv.length === 2 && argv[0] === '--run-contracts') {
     const plan = await buildPlan({mode: argv[1]});
-    if (plan.mode === 'source-only') await assertNoCompilation(plan.contracts);
+    await assertNoCompilation(plan.contracts);
     const summary = planSummary(plan);
     for (const line of summary) console.log(line);
     await writeSummary(summary.join('\n') + '\n');
@@ -168,7 +115,7 @@ async function main(argv) {
     if (result.error) throw result.error;
     return result.status ?? 1;
   }
-  throw Error('Usage: source-check-plan.mjs --detect-mode | --run-contracts full|source-only');
+  throw Error('Usage: source-check-plan.mjs --run-contracts full|source-only');
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

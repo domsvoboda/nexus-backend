@@ -94,3 +94,25 @@ test('a candidate cannot mix component versions or invent an AppImage architectu
     } finally {await fs.rm(root,{recursive:true,force:true});}
   }
 });
+
+test('Nexus archives require x86_64 and cannot mix with the Electron namespace', async () => {
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'nexus-channel-candidate-'));
+  const add=async name=>{
+    await fs.writeFile(path.join(root,`${name}.tar.xz`),'binary fixture');
+    await fs.writeFile(path.join(root,`${name}-source.tar.xz`),'source fixture');
+    await fs.writeFile(path.join(root,`${name}.manifest.json`),'{}');
+  };
+  try {
+    await add('nexus-backend-0.2.17-linux-x86_64');
+    await add('xodus-nexus-backend-0.2.17-linux-aarch64');
+    await assert.rejects(writeManifest('backend',root,context),/one version/);
+    for (const suffix of ['.tar.xz','-source.tar.xz','.manifest.json'])
+      await fs.unlink(path.join(root,'xodus-nexus-backend-0.2.17-linux-aarch64'+suffix));
+    await add('nexus-backend-0.2.17-linux-aarch64');
+    await assert.rejects(writeManifest('backend',root,context),/Linux x86_64 only/);
+    for (const suffix of ['.tar.xz','-source.tar.xz','.manifest.json'])
+      await fs.unlink(path.join(root,'nexus-backend-0.2.17-linux-aarch64'+suffix));
+    assert.equal((await writeManifest('backend',root,context)).files.length,5);
+    assert.equal((await verifyManifest(root,{kind:'backend'})).files.length,5);
+  } finally { await fs.rm(root,{recursive:true,force:true}); }
+});

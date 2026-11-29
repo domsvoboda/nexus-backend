@@ -13,17 +13,27 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  plan:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.channel.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Read the checked distribution and architecture set
+        id: channel
+        run: |
+          node --input-type=module -e 'import {backendBuildMatrix,readBuildConfig} from "./scripts/source-contract.mjs"; console.log("matrix=" + JSON.stringify(backendBuildMatrix(readBuildConfig(new URL("./", import.meta.url)))));' >> "$GITHUB_OUTPUT"
   build:
     if: github.ref == 'refs/heads/main'
+    needs: plan
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          # Ubuntu 22.04 keeps the glibc 2.35 baseline on both architectures.
-          - runner: ubuntu-22.04
-            suffix: x86_64
-          - runner: ubuntu-22.04-arm
-            suffix: aarch64
+      # Ubuntu 22.04 preserves the glibc 2.35 distribution baseline.
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps:
