@@ -26,6 +26,18 @@
       "approvedBy": "domsvoboda",
       "realGameTest": true,
       "evidence": "Explicit maintainer request to publish backend 0.2.16 on 2026-11-20. Main source checks and the explicit Ubuntu 22.04 candidate build and native tests passed for x86_64 and aarch64. The original merged candidate's ten assets, SHA-256 and binary/source SHA-512 checksums, package provenance, member hashes and ELF architectures were verified. The published launcher install code staged the exact x86_64 candidate in the isolated test profile. Age of Empires II: Definitive Edition 101.103.57257.0 used this backend and the Standard runtime with a genuine online Store content license and successful package registration, reached its main menu without the tampering warning, and exited normally; the maintainer confirmed the game worked on this run. No independent skirmish, multiplayer, CachyOS or ARM64 game result is claimed. Publish these original CI bytes and the digest-bound notes without rebuilding or activating in the ordinary profile."
+    },
+    {
+      "kind": "backend",
+      "repository": "domsvoboda/nexus-backend",
+      "runId": "46273136691",
+      "commit": "b20a244f55dfe68106fc0317b9f2039748f1229a",
+      "manifestSha256": "e7945eba0fd15481129bb992e640bc236408fc59aaeab7aa37c773b74bb01190",
+      "notesSha256": "fa71316e6827ffb2850aea2d3e5264c36ade774d4a01287e070277a01ce6d787",
+      "approved": true,
+      "approvedBy": "domsvoboda",
+      "realGameTest": false,
+      "evidence": "Explicit maintainer authorization on 2026-11-29 for the distinct Nexus Backend 0.2.17 native stable release, GPL-3.0 for the two owned provider crates and repository immutability, without changing the Electron channel. Both reviewed integration PRs passed source checks. The explicit main Actions run built and tested the Linux x86_64 pair on Ubuntu 22.04. Independently verified the original six candidate files, source and binary SHA-512 checksums, exact CLI and service SHA-256, native manifest contracts and ELF x86_64/glibc symbol floor. The exact candidate CLI reported a ready portable provider and no saved account without writing any files in an isolated network-disabled HOME. No real account, game launch, or live profile was used. Promote these exact original bytes only, immutable and not Latest."
     }
   ]
 }
