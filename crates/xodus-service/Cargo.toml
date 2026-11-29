@@ -1,11 +1,12 @@
 [package]
 name = "xodus-service"
-version = "0.1.0"
+version = "0.2.17"
 edition = "2024"
 rust-version = { workspace = true }
 
 [dependencies]
-xodus = { path = "../xodus" }
+xodus = { path = "../xodus", default-features = false }
+xodus-portable-provider = { path = "../xodus-portable-provider" }
 tokio = { workspace = true }
 reqwest = { workspace = true }
 chrono = { workspace = true }
@@ -19,7 +20,11 @@ serde = { version = "1.0", features = ["derive"] }
 base64 = { workspace = true }
 
 [features]
+default = ["linux-keyring"]
 tokio_console = ["dep:console-subscriber"]
+# Forwarded explicitly so the portable build (--no-default-features) cannot pull
+# the legacy desktop D-Bus/X11 keyring back in through xodus defaults.
+linux-keyring = ["xodus/linux-keyring"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nix = { version = "0.31.3", default-features = false, features = ["poll"] }

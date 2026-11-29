@@ -15,6 +15,7 @@ mod simple_context;
 mod store_license;
 mod store_updates;
 mod utils;
+mod provider;
 
 const XML_MAGIC: u32 = 0x58445358;
 const PROTO_MAGIC: u32 = 0x58445350;
@@ -41,11 +42,25 @@ async fn main() {
         registry.init();
     }
 
-    if let Err(error) = xodus::secrets::init_secrets() {
-        xodus::tokens::store::TokenStoreError::from(error).report();
-        std::process::exit(1);
-    }
-    let tokens = Arc::new(TokenManager::with_keychain_and_memory());
+    // Explicit provider selection, captured BEFORE any global keychain init. The
+    // service takes no CLI arguments: its parent passes the captured selection
+    // through these inherited variables, so a portable selection never touches the
+    // system wallet and a rejected selection never falls back to it.
+    let tokens = match provider::compose_from_environment() {
+        Ok(provider::Composition::Portable { tokens, .. }) => Arc::new(tokens),
+        Ok(provider::Composition::LegacyKeychain) => {
+            if let Err(error) = xodus::secrets::init_secrets() {
+                xodus::tokens::store::TokenStoreError::from(error).report();
+                std::process::exit(1);
+            }
+            Arc::new(TokenManager::with_keychain_and_memory())
+        }
+        Err(error) => {
+            // No fallback: report the stable code and exit.
+            eprintln!("NEXUS_CREDENTIAL_ERROR_V1 {}", error);
+            std::process::exit(1);
+        }
+    };
     if let Err(error) =
         xodus::tokens::device::ensure_device_credentials(&reqwest::Client::new(), &tokens).await
     {

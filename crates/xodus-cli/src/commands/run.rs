@@ -622,7 +622,14 @@ fn create_launch_chain_mirror(
     )?;
     let mut bytes = 0;
     for (relative, fd) in &decrypted {
-        bytes += write_launch_stub(&mirror.path().join(relative), *fd, true)?;
+        let destination = mirror.path().join(relative);
+        bytes += if *relative == entry_path {
+            write_launch_stub(&destination, *fd, true)?
+        } else {
+            // Auxiliary DOS executables are package data from the emulator's
+            // perspective. They need their full bytes, not a synthesized PE stub.
+            write_auxiliary_launch_image(&destination, *fd)?
+        };
     }
     let executable_count = decrypted.len();
     let entry = mirror.path().join(entry_path);
@@ -664,6 +671,29 @@ fn create_launch_mirror(
     }
 
     Ok((mirror, mirror_directory))
+}
+
+fn write_auxiliary_launch_image(path: &Path, fd: RawFd) -> std::io::Result<u64> {
+    // The caller supplies an image that already passed Store license and
+    // package processing. MZ includes DOS and NE files as well as PE files.
+    let image = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
+    let size = image.metadata()?.len();
+    let mut signature = [0u8; 2];
+    image.read_exact_at(&mut signature, 0)?;
+    if signature != *b"MZ" {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "auxiliary launch image has no MZ signature"));
+    }
+    let output = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    let mut buffer = vec![0u8; 1024 * 1024];
+    let mut offset = 0;
+    while offset < size {
+        let bytes = (size - offset).min(buffer.len() as u64) as usize;
+        image.read_exact_at(&mut buffer[..bytes], offset)?;
+        output.write_all_at(&buffer[..bytes], offset)?;
+        offset += bytes as u64;
+    }
+    output.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+    Ok(size)
 }
 
 fn write_launch_stub(stub_path: &Path, fd: RawFd, materialize: bool) -> std::io::Result<u64> {
@@ -837,6 +867,10 @@ pub async fn run(
     market: Option<String>,
     license_cache: Option<String>,
     offline: bool,
+    // Explicitly captured provider configuration (S3): applied to the launched
+    // child so a descendant service inherits exactly the selection the user made,
+    // never a stale ambient one and never an implicit legacy fallback.
+    provider: Option<&crate::provider::CapturedProvider>,
 ) -> ExitCode {
     let mut lfiles: HashMap<String, SegmentFile> = HashMap::new();
 
@@ -1049,6 +1083,11 @@ pub async fn run(
         .env("WINE_DLL_FILE_MAP", env_value)
         .env("WINE_EXE_FILE_MAP", exe_env_value);
     command.env_remove(MOUNT_WORKSPACE_ENV);
+    // Propagate (or explicitly clear) the credential-provider selection.
+    match provider {
+        Some(captured) => captured.apply_to(command.as_std_mut()),
+        None => crate::provider::CapturedProvider::clear_from(command.as_std_mut()),
+    }
     let inherit_views = (|| -> std::io::Result<()> {
         if let Some(view) = &launch_mirror { view.inherit_into(command.as_std_mut())?; }
         if let Some(workspace) = &mount_workspace { workspace.configure(&mut command)?; }
@@ -1698,6 +1737,30 @@ mod tests {
             .is_symlink());
         assert_eq!(std::fs::read(source.join("Dungeons.exe")).unwrap(), b"encrypted launcher");
         assert_eq!(std::fs::read(nested.join("Shipping.exe")).unwrap(), b"encrypted child");
+    }
+
+    #[test]
+    fn launch_chain_preserves_dos_image_as_auxiliary_and_requires_pe_for_entry() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("game");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("Launcher.exe"), b"original launcher").unwrap();
+        std::fs::write(source.join("Game.exe"), b"original DOS program").unwrap();
+        let mut launcher = tempfile::tempfile().unwrap();
+        launcher.write_all(&fake_pe()).unwrap();
+        let mut dos = tempfile::tempfile().unwrap();
+        let mut dos_bytes = vec![0u8; 128];
+        dos_bytes[..2].copy_from_slice(b"MZ");
+        dos.write_all(&dos_bytes).unwrap();
+        let launcher_name = String::from("Launcher.exe");
+        let dos_name = String::from("Game.exe");
+        let files = vec![(&launcher_name, launcher.as_raw_fd()), (&dos_name, dos.as_raw_fd())];
+        let (view, entry, count, size) = create_launch_chain_mirror(&source, &launcher_name, &files).unwrap();
+        assert_eq!((count, size), (2, 1024 + 128));
+        assert_eq!(std::fs::read(entry).unwrap(), fake_pe());
+        assert_eq!(std::fs::read(view.path().join(&dos_name)).unwrap(), dos_bytes);
+        assert_eq!(std::fs::read(source.join(&dos_name)).unwrap(), b"original DOS program");
+        assert!(create_launch_chain_mirror(&source, &dos_name, &files).is_err());
     }
 
     #[test]

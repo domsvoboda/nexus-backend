@@ -57,14 +57,14 @@ impl TokenBackend for KeychainBackend {
 
     fn set(&self, key: &str, value: &[u8]) -> Result<(), TokenStoreError> {
         crate::secrets::get_entry(key)?.set_secret(&encode_secret(value))?;
-        #[cfg(all(target_os = "linux", not(feature = "key-chain-file")))]
+        #[cfg(all(target_os = "linux", not(feature = "key-chain-file"), feature = "linux-keyring"))]
         crate::keyring_persistence::sync_after_write();
         Ok(())
     }
 
     fn remove(&self, key: &str) -> Result<(), TokenStoreError> {
         deletion_result(crate::secrets::get_entry(key)?.delete_credential())?;
-        #[cfg(all(target_os = "linux", not(feature = "key-chain-file")))]
+        #[cfg(all(target_os = "linux", not(feature = "key-chain-file"), feature = "linux-keyring"))]
         crate::keyring_persistence::sync_after_write();
         Ok(())
     }
