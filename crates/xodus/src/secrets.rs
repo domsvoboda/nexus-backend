@@ -9,11 +9,24 @@ pub fn init_secrets() -> Result<(), keyring_core::Error> {
                 .expect("Invalid secrets backing path"),
         )?;
         keyring_core::set_default_store(store);
+        // The file-backed sample store is the selected provider for this build.
+        return Ok(());
     }
 
-    #[cfg(not(feature = "key-chain-file"))]
+    // Portable-provider build (`--no-default-features`): no desktop Secret Service
+    // is compiled in, so configuring one is a programming error. Expressed as a
+    // single exclusive expression for the no-keyring build so no code after it is
+    // unreachable; it fails closed and never becomes a plaintext/file fallback.
+    #[cfg(all(not(feature = "key-chain-file"), target_os = "linux", not(feature = "linux-keyring")))]
     {
-        #[cfg(target_os = "linux")]
+        Err(keyring_core::Error::PlatformFailure(Box::new(std::io::Error::other(
+            "This build has no desktop keyring provider; select the portable credential provider explicitly.",
+        ))))
+    }
+
+    #[cfg(any(feature = "key-chain-file", feature = "linux-keyring", not(target_os = "linux")))]
+    {
+        #[cfg(all(target_os = "linux", feature = "linux-keyring"))]
         {
             activate_desktop_keyring();
             keyring_core::set_default_store(dbus_secret_service_keyring_store::Store::new()?);
@@ -31,15 +44,15 @@ pub fn init_secrets() -> Result<(), keyring_core::Error> {
             )?;
             keyring_core::set_default_store(store);
         }
-    }
 
-    Ok(())
+        Ok(())
+    }
 }
 
 // Some KDE installations advertise ksecretd only under its compatibility
 // activation name. Respect an existing/default Secret Service provider first.
 // This starts a packaged user service, never installs or configures a keyring.
-#[cfg(all(target_os = "linux", not(feature = "key-chain-file")))]
+#[cfg(all(target_os = "linux", not(feature = "key-chain-file"), feature = "linux-keyring"))]
 fn activate_desktop_keyring() {
     use dbus::blocking::Connection;
     use std::time::Duration;

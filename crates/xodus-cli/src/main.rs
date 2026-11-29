@@ -1,6 +1,6 @@
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use tracing_subscriber::Layer;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -12,6 +12,7 @@ mod license_cache;
 mod installation_state;
 mod package;
 mod package_plan;
+mod provider;
 #[cfg(feature = "native-webview")]
 mod webview;
 #[cfg(not(feature = "native-webview"))]
@@ -20,19 +21,19 @@ mod webview;
 
 #[derive(Subcommand)]
 enum SubCommand {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "linux-keyring"))]
     #[command(about = "Gracefully stop only a Nexus-owned session keyring without accessing credentials")]
     KeyringSessionStop {
         #[arg(long)]
         provider_pid: u32,
     },
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "linux-keyring"))]
     #[command(about = "Create the first default wallet using the provider's password dialog")]
     KeyringCreate {
         #[arg(long, default_value = "")]
         window_id: String,
     },
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "linux-keyring"))]
     #[command(about = "Unlock the default system wallet without reading credentials or signing in")]
     KeyringUnlock {
         #[arg(long, default_value = "")]
@@ -99,7 +100,7 @@ enum SubCommand {
         #[arg(long)]
         forget: Option<String>,
     },
-    #[command(about = "Show whether Xodus has a stored Microsoft account")]
+    #[command(about = "Show whether Nexus has a stored Microsoft account")]
     Account {
         #[arg(long, default_value_t = false)]
         json: bool,
@@ -144,6 +145,8 @@ enum SubCommand {
     Login {
         #[arg(long, default_value_t = false, help = "Sign in the Xbox player account instead of the license account")]
         player: bool,
+        #[arg(long, default_value_t = false, help = "Renew the existing role with the same Microsoft identity, preserving it on cancellation")]
+        reauth: bool,
     },
     Logout {
         #[arg(long, default_value_t = false, help = "Remove device license")]
@@ -183,7 +186,7 @@ enum SubCommand {
         market: Option<String>,
     },
     #[cfg(unix)]
-    #[command(about = "Run a Game with xodus wine")]
+    #[command(about = "Run a game with Wine")]
     Run {
         source: String,
         wine: String,
@@ -250,13 +253,45 @@ enum ClepAction {
 }
 
 #[derive(Parser)]
-#[command(version, about, long_about = None)]
+#[command(version, about = "Nexus Backend command-line client", long_about = None)]
 struct CliArgs {
     #[cfg(not(feature = "native-webview"))]
     #[arg(long, help = "Use Nexus external sign-in UI protocol version 1 on private stdio")]
     external_webview_stdio: bool,
+    // Explicit, versioned credential-provider selection. Parsed BEFORE any global
+    // keyring initialisation. Omitting these keeps the original system-keychain
+    // behaviour; there is no environment variable and no fallback.
+    #[arg(
+        long,
+        value_name = "PROVIDER",
+        help = "Credential provider to use explicitly (accepted: legacy|portable; default keeps the system keyring)"
+    )]
+    credential_store: Option<String>,
+    #[arg(
+        long,
+        value_name = "PROFILE",
+        help = "Private credential profile name; required with --credential-store portable"
+    )]
+    profile: Option<String>,
+    #[arg(long, help = "Print non-secret portable credential provider status as JSON, then exit")]
+    provider_status: bool,
     #[command(subcommand)]
-    command: SubCommand,
+    /// Omitted only for standalone `--provider-status`; otherwise required.
+    command: Option<SubCommand>,
+}
+
+/// Private base directory for portable credential profiles.
+///
+/// Honours XDG_STATE_HOME when set, else ~/.local/state. No production path is
+/// invented here: the store creates the per-profile directory 0700 on first write.
+fn portable_profile_base() -> std::path::PathBuf {
+    if let Some(state) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+        return std::path::PathBuf::from(state).join("xodus");
+    }
+    match std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        Some(home) => std::path::PathBuf::from(home).join(".local/state/xodus"),
+        None => std::env::temp_dir().join("xodus-state"),
+    }
 }
 
 #[tokio::main]
@@ -280,31 +315,43 @@ async fn main() -> ExitCode {
     {
         registry.init();
     }
-    // Connects are bounded so an unreachable Microsoft is detected in seconds
-    // (offline launches then fall back to the stored license at once); no
-    // overall request timeout, because this client also streams game data.
-    let client = reqwest::ClientBuilder::new()
-        .user_agent(format!("xodus-cli/{}", env!("CARGO_PKG_VERSION")))
-        .connection_verbose(true)
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .build()
-        .unwrap();
-    let args = CliArgs::parse();
-    #[cfg(target_os = "linux")]
-    if let SubCommand::KeyringSessionStop { provider_pid } = &args.command {
+    let mut args = CliArgs::parse();
+    if args.provider_status && args.command.is_some() {
+        eprintln!("NEXUS_CREDENTIAL_ERROR_V1 credential-status-conflict");
+        eprintln!("--provider-status is a standalone query; do not supply a subcommand");
+        return ExitCode::FAILURE;
+    }
+    // A subcommand is required unless this is the standalone provider-status query.
+    if args.command.is_none() && !args.provider_status {
+        CliArgs::command().print_help().ok();
+        eprintln!("\nerror: a subcommand is required unless --provider-status is given");
+        return ExitCode::FAILURE;
+    }
+    // Early keyring subcommands must run BEFORE portable/legacy secret
+    // initialisation and before the later owned `command` binding, so they borrow
+    // the parsed command here. Without this the linux-keyring (default) build
+    // references a name that does not exist yet.
+    #[cfg(all(target_os = "linux", feature = "linux-keyring"))]
+    let keyring_command = args
+        .command
+        .as_ref()
+        .filter(|c| matches!(c, SubCommand::KeyringSessionStop { .. } | SubCommand::KeyringUnlock { .. } | SubCommand::KeyringCreate { .. }));
+
+    #[cfg(all(target_os = "linux", feature = "linux-keyring"))]
+    if let Some(SubCommand::KeyringSessionStop { provider_pid }) = keyring_command {
         let state = xodus::keyring_session::stop_session_provider(*provider_pid);
         println!("{}", serde_json::json!({"schema": 1, "state": state.as_str()}));
         return if state == xodus::keyring_session::StopState::Unavailable { ExitCode::FAILURE } else { ExitCode::SUCCESS };
     }
-    #[cfg(target_os = "linux")]
-    if let SubCommand::KeyringUnlock { window_id } | SubCommand::KeyringCreate { window_id } = &args.command {
+    #[cfg(all(target_os = "linux", feature = "linux-keyring"))]
+    if let Some(SubCommand::KeyringUnlock { window_id } | SubCommand::KeyringCreate { window_id }) = keyring_command {
         use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
         let cancelled = Arc::new(AtomicBool::new(false));
         let signal = cancelled.clone();
         let state = if ctrlc::set_handler(move || { signal.store(true, Ordering::SeqCst); }).is_err() {
             xodus::keyring_unlock::UnlockState::Unavailable
         } else {
-            if matches!(&args.command, SubCommand::KeyringCreate { .. }) {
+            if matches!(keyring_command, Some(SubCommand::KeyringCreate { .. })) {
                 xodus::keyring_unlock::create_default(window_id, &cancelled)
             } else {
                 xodus::keyring_unlock::unlock_default(window_id, &cancelled)
@@ -318,8 +365,77 @@ async fn main() -> ExitCode {
         webview::enable_stdio();
     }
 
+    // Explicit provider selection happens BEFORE any global keychain init, so a
+    // portable selection never touches the system wallet, and a rejected
+    // selection never falls back to it.
+    // Reject anything outside the advertised mode list before parsing, so the
+    // `--help` surface and the accepted values can never drift apart.
+    if let Some(mode) = args.credential_store.as_deref() {
+        if !provider::SUPPORTED_MODES.split('|').any(|m| m == mode) {
+            eprintln!("NEXUS_CREDENTIAL_ERROR_V1 credential-provider-unknown-mode");
+            eprintln!("--credential-store must be one of: {}", provider::SUPPORTED_MODES);
+            return ExitCode::FAILURE;
+        }
+    }
+    let selection = match provider::select(args.credential_store.as_deref(), args.profile.as_deref()) {
+        Ok(selection) => selection,
+        Err(error) => {
+            eprintln!("NEXUS_CREDENTIAL_ERROR_V1 {}", error.code());
+            eprintln!("{error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // Capture the validated root once without opening or creating the profile.
+    let portable = match selection.as_ref().filter(|s| !s.is_legacy()) {
+        Some(s) => match provider::CapturedProvider::new(s, portable_profile_base()) {
+            Ok(captured) => Some((s, captured)),
+            Err(error) => {
+                eprintln!("NEXUS_CREDENTIAL_ERROR_V1 {}", error.code());
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+    if args.provider_status {
+        let Some((s, captured)) = portable else {
+            eprintln!("NEXUS_CREDENTIAL_ERROR_V1 credential-provider-missing");
+            eprintln!("select --credential-store portable --profile <id> first");
+            return ExitCode::FAILURE;
+        };
+        // Read-only health query, even for a fresh profile. No HTTP client,
+        // write-readiness probe, keyring or remote device registration.
+        return match xodus_portable_provider::PortableBackend::open(s, captured.profile_root) {
+            Ok(backend) => {
+                println!("{}", provider::status_json(backend.status_code()));
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("NEXUS_CREDENTIAL_ERROR_V1 {}", error.code());
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    if let (Some((selection, captured)), Some(SubCommand::Account { json })) = (&portable, &args.command) {
+        // Local observation is not permission to initialize an account or test writes.
+        return print_account(*json, xodus_portable_provider::PortableBackend::observed_users(selection, captured.profile_root.clone()));
+    }
+
+    // Bound connection setup, not the duration of actual game downloads.
+    let client = match reqwest::ClientBuilder::new()
+        .user_agent(format!("xodus-cli/{}", env!("CARGO_PKG_VERSION")))
+        .connection_verbose(true)
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .build()
+    {
+        Ok(client) => client,
+        Err(_) => {
+            eprintln!("Unable to initialize the HTTPS client. Check system CA certificates and TLS configuration.");
+            return ExitCode::FAILURE;
+        }
+    };
     // Public preflight must not activate a keyring, provision a device or sign in.
-    if let SubCommand::ResolvePackage { product, json: _, market, include_dlc } = &args.command {
+    if let Some(SubCommand::ResolvePackage { product, json: _, market, include_dlc }) = &args.command {
         return match package_plan::resolve(&client, &product.to_uppercase(), &market.to_uppercase()).await {
             Ok(plan) => {
                 let plan = if *include_dlc { plan } else { plan.without_durable_selection() };
@@ -328,11 +444,34 @@ async fn main() -> ExitCode {
             Err(error) => { eprintln!("{error}"); ExitCode::FAILURE },
         };
     }
-    if let Err(error) = xodus::secrets::init_secrets() {
-        xodus::tokens::store::TokenStoreError::from(error).report();
+    let (portable_composition, captured_provider) = match portable {
+        Some((s, captured)) => match provider::compose(s, captured.profile_root.clone()) {
+            Ok(composition) => (Some(composition), Some(captured)),
+            Err(error) => {
+                eprintln!("NEXUS_CREDENTIAL_ERROR_V1 {}", error.code());
+                eprintln!("{error}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => (None, None),
+    };
+    // Past this point every path needs a real subcommand; the standalone
+    // provider-status query already returned above.
+    let Some(command) = args.command.take() else {
+        eprintln!("NEXUS_CREDENTIAL_ERROR_V1 credential-command-missing");
         return ExitCode::FAILURE;
-    }
-    let tokens = TokenManager::with_keychain_and_memory();
+    };
+    let tokens = match portable_composition {
+        Some(provider::Composition::Portable { tokens, .. }) => tokens,
+        _ => {
+            // Original production path, unchanged.
+            if let Err(error) = xodus::secrets::init_secrets() {
+                xodus::tokens::store::TokenStoreError::from(error).report();
+                return ExitCode::FAILURE;
+            }
+            TokenManager::with_keychain_and_memory()
+        }
+    };
 
     // Clep/SpLicense are pure local data transforms and Logout only removes
     // stored credentials - none of them need a device identity, so don't
@@ -341,7 +480,7 @@ async fn main() -> ExitCode {
     // keychain, provisioning fails outright, which previously meant even
     // these fully offline commands were unusable.
     let needs_device_credentials = !matches!(
-        args.command,
+        command,
         SubCommand::Account { .. }
             | SubCommand::SavedAccounts { .. }
             | SubCommand::Profile { .. }
@@ -353,11 +492,12 @@ async fn main() -> ExitCode {
             | SubCommand::Clep { .. }
             | SubCommand::SpLicense { .. }
             | SubCommand::Logout { .. }
+            | SubCommand::Login { reauth: true, .. }
     );
     // An offline launch never contacts Microsoft: the stored device license
     // and the stored offline content license are all it uses.
     #[cfg(unix)]
-    let offline_launch = matches!(args.command, SubCommand::Run { offline: true, .. });
+    let offline_launch = matches!(command, SubCommand::Run { offline: true, .. });
     #[cfg(not(unix))]
     let offline_launch = false;
     // A launch with an offline license cache may outlive the device token
@@ -366,10 +506,12 @@ async fn main() -> ExitCode {
     // which still decides: only an unreachable Microsoft lets the stored
     // offline license stand in, a refusal fails as before.
     #[cfg(unix)]
-    let launch_with_license_cache = matches!(args.command, SubCommand::Run { license_cache: Some(_), .. });
+    let launch_with_license_cache = matches!(command, SubCommand::Run { license_cache: Some(_), .. });
     #[cfg(not(unix))]
     let launch_with_license_cache = false;
     if needs_device_credentials && !offline_launch {
+        // Portable CLI AND service composition already established the binding,
+        // key and real encrypted write readiness before returning TokenManager.
         if let Err(error) = xodus::tokens::device::ensure_device_credentials(&client, &tokens).await {
             if launch_with_license_cache && tokens.get_device_license().is_ok() {
                 eprintln!(
@@ -382,12 +524,12 @@ async fn main() -> ExitCode {
         }
     }
 
-    let code = match args.command {
-        #[cfg(target_os = "linux")]
+    let code = match command {
+        #[cfg(all(target_os = "linux", feature = "linux-keyring"))]
         SubCommand::KeyringSessionStop { .. } => unreachable!(),
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", feature = "linux-keyring"))]
         SubCommand::KeyringUnlock { .. } => unreachable!(),
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", feature = "linux-keyring"))]
         SubCommand::KeyringCreate { .. } => unreachable!(),
         SubCommand::ResolvePackage { .. } => unreachable!(),
         SubCommand::Download {
@@ -418,20 +560,13 @@ async fn main() -> ExitCode {
                 Err(error)=>{error.report();ExitCode::FAILURE}
             }
         }
-        SubCommand::Account { json } => match tokens.account_users() {
-            Ok((store,player))=>{
-                if json {println!("{}",account_json(store,player));}
-                else if let Some(user)=store {println!("{}",user.username);}else{println!("No stored Microsoft account");}
-                ExitCode::SUCCESS
-            },
-            Err(error)=>{error.report();ExitCode::FAILURE}
-        },
+        SubCommand::Account { json } => print_account(json, tokens.account_users()),
         SubCommand::Profile { json, license } => commands::profile::run(&tokens, json, license).await,
         SubCommand::NativeSocial { action } => commands::native_social::run(&tokens,action).await,
         SubCommand::Social { .. } => commands::social::run(&tokens).await,
         SubCommand::GameActivity { title_id, json } => commands::game_activity::run(&tokens, title_id, json).await,
         SubCommand::Achievements { title_id, json } => commands::achievements::run(&tokens, title_id, json).await,
-        SubCommand::Login { player } => commands::login::run(&client, &tokens, player).await,
+        SubCommand::Login { player, reauth } => commands::login::run(&client, &tokens, player, reauth).await,
         SubCommand::Logout { device, player } => commands::logout::run(&tokens, device, player).await,
         SubCommand::Extract {
             path,
@@ -500,6 +635,7 @@ async fn main() -> ExitCode {
                 market,
                 license_cache,
                 offline,
+                captured_provider.as_ref(),
             )
             .await
         }
@@ -519,6 +655,18 @@ async fn main() -> ExitCode {
     xodus::secrets::destroy_secrets();
 
     code
+}
+
+fn print_account(json: bool, users: Result<(Option<xodus::models::secrets::User>, Option<xodus::models::secrets::User>), xodus::tokens::store::TokenStoreError>) -> ExitCode {
+    match users {
+        Ok((store, player)) => {
+            if json { println!("{}", account_json(store, player)); }
+            else if let Some(user) = store { println!("{}", user.username); }
+            else { println!("No stored Microsoft account"); }
+            ExitCode::SUCCESS
+        }
+        Err(error) => { error.report(); ExitCode::FAILURE }
+    }
 }
 
 fn account_json(store:Option<xodus::models::secrets::User>,player:Option<xodus::models::secrets::User>)->serde_json::Value{
@@ -543,7 +691,7 @@ mod account_cli_tests {
     }
     #[test]
     fn saved_account_retention_is_explicit_and_mutations_are_exclusive(){
-        assert!(matches!(CliArgs::try_parse_from(["xodus-cli","saved-accounts","--enable","--json"]).unwrap().command,SubCommand::SavedAccounts{enable:true,..}));
+        assert!(matches!(CliArgs::try_parse_from(["xodus-cli","saved-accounts","--enable","--json"]).unwrap().command,Some(SubCommand::SavedAccounts{enable:true,..})));
         for args in [vec!["xodus-cli","saved-accounts","--enable","--use","a"],vec!["xodus-cli","saved-accounts","--enable","--forget","a"],vec!["xodus-cli","saved-accounts","--use","a","--forget","a"]]{assert!(CliArgs::try_parse_from(args).is_err());}
     }
 }

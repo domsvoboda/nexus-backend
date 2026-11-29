@@ -162,6 +162,8 @@ pub struct LoginAttempt {
     role: AccountRole,
     epoch: String,
     device: Vec<u8>,
+    // Only explicit reauthentication is identity-bound. Never serialized.
+    expected_puid: Option<String>,
 }
 /// Identity guard for offline operations that require no current network ticket.
 pub struct AccountIdentitySnapshot {
@@ -177,16 +179,30 @@ impl AccountIdentitySnapshot {
     }
 }
 
+enum LegacyRead { Observe, Materialize }
+
 impl TokenManager {
-    /// Presence is authoritative, including signed-out state. Corruption never
-    /// falls back to retained v1 keys. Migration does not destructively clean v1.
     pub(super) fn accounts_unlocked(&self) -> Result<Accounts, TokenStoreError> {
-        if let Some(bytes) = self.persistent.get(ACCOUNT_STATE)? {
-            if bytes.len() > MAX_BYTES {
-                return Err(invalid());
-            }
-            let state: Accounts = serde_json::from_slice(&bytes)?;
-            state.validate()?;
+        self.load_accounts_unlocked(LegacyRead::Materialize)
+    }
+
+    fn existing_accounts_unlocked(&self) -> Result<Option<Accounts>, TokenStoreError> {
+        let Some(bytes) = self.persistent.get(ACCOUNT_STATE)? else {
+            return Ok(None);
+        };
+        if bytes.len() > MAX_BYTES {
+            return Err(invalid());
+        }
+        let state: Accounts = serde_json::from_slice(&bytes)?;
+        state.validate()?;
+        Ok(Some(state))
+    }
+
+    /// Presence is authoritative, including signed-out state. Corruption never
+    /// falls back to retained v1 keys. Status projections validate older data
+    /// in memory; unlike a bound SDK session they do not need durable epochs.
+    fn load_accounts_unlocked(&self, legacy: LegacyRead) -> Result<Accounts, TokenStoreError> {
+        if let Some(state) = self.existing_accounts_unlocked()? {
             return Ok(state);
         }
         let mut state = Accounts::empty();
@@ -220,9 +236,11 @@ impl TokenManager {
                 });
             }
         }
-        // Pure reads of a genuinely empty keyring do not provision a record.
         if state.store.credentials.is_some() {
-            self.write_accounts_unlocked(&state)?;
+            match legacy {
+                LegacyRead::Materialize => self.write_accounts_unlocked(&state)?,
+                LegacyRead::Observe => state.validate()?,
+            }
         }
         Ok(state)
     }
@@ -287,13 +305,59 @@ impl TokenManager {
         &self,
         role: AccountRole,
     ) -> Result<(LoginAttempt, Token), TokenStoreError> {
+        self.begin_role_login_kind(role, false)
+    }
+    /// Check the exact existing role before any reauthentication network work.
+    /// Older account records may be observed or explicitly materialized elsewhere,
+    /// but reauthentication never creates a new account record.
+    pub fn check_role_reauthentication(&self, role: AccountRole) -> Result<(), TokenStoreError> {
         let _guard = self.persistent_update()?;
-        let mut s = self.accounts_unlocked()?;
+        self.reauthentication_state_unlocked(role).map(|_| ())
+    }
+
+    fn reauthentication_state_unlocked(
+        &self,
+        role: AccountRole,
+    ) -> Result<(Accounts, String), TokenStoreError> {
+        let mut state = self
+            .existing_accounts_unlocked()?
+            .ok_or(TokenStoreError::SessionChanged)?;
+        let puid = state
+            .slot_mut(role)
+            .credentials
+            .as_ref()
+            .filter(|credentials| credentials.authenticated)
+            .and_then(|credentials| credentials.user.as_ref())
+            .ok_or(TokenStoreError::SessionChanged)?
+            .puid
+            .clone();
+        Ok((state, puid))
+    }
+
+    /// Keep the existing role until a complete same-identity login commits.
+    pub fn begin_role_reauthentication(
+        &self,
+        role: AccountRole,
+    ) -> Result<(LoginAttempt, Token), TokenStoreError> {
+        self.begin_role_login_kind(role, true)
+    }
+    fn begin_role_login_kind(
+        &self,
+        role: AccountRole,
+        reauthenticate: bool,
+    ) -> Result<(LoginAttempt, Token), TokenStoreError> {
+        let _guard = self.persistent_update()?;
+        let (mut s, expected_puid) = if reauthenticate {
+            let (state, puid) = self.reauthentication_state_unlocked(role)?;
+            (state, Some(puid))
+        } else {
+            (self.accounts_unlocked()?, None)
+        };
         let device = Self::read_token_store(&*self.persistent, keys::DEVICE_TOKENS, PASSPORT_STS)?
             .ok_or(TokenStoreError::NotFound)?;
         // An explicit login attempt, unlike an empty status read, needs stable
         // persisted absence epochs across the browser/network interval.
-        if self.persistent.get(ACCOUNT_STATE)?.is_none() {
+        if !reauthenticate && self.persistent.get(ACCOUNT_STATE)?.is_none() {
             self.write_accounts_unlocked(&s)?;
         }
         let epoch = s.slot_mut(role).epoch.clone();
@@ -302,6 +366,7 @@ impl TokenManager {
                 role,
                 epoch,
                 device: serde_json::to_vec(&device)?,
+                expected_puid,
             },
             device,
         ))
@@ -312,6 +377,9 @@ impl TokenManager {
         user: User,
         tokens: HashMap<String, Token>,
     ) -> Result<(), TokenStoreError> {
+        if attempt.expected_puid.as_ref().is_some_and(|puid|puid != &user.puid) {
+            return Err(TokenStoreError::SessionChanged);
+        }
         let c = Credentials {
             user: Some(user),
             tokens,
@@ -319,7 +387,11 @@ impl TokenManager {
         };
         c.validate()?;
         let _guard = self.persistent_update()?;
-        let mut s = self.accounts_unlocked()?;
+        let mut s = if attempt.expected_puid.is_some() {
+            self.existing_accounts_unlocked()?.ok_or(TokenStoreError::SessionChanged)?
+        } else {
+            self.accounts_unlocked()?
+        };
         let device = Self::read_token_store(&*self.persistent, keys::DEVICE_TOKENS, PASSPORT_STS)?
             .ok_or(TokenStoreError::SessionChanged)?;
         if s.slot_mut(attempt.role).epoch != attempt.epoch
@@ -404,7 +476,7 @@ impl TokenManager {
     /// One coherent projection, including an explicit player without Store sign-in.
     pub fn account_users(&self) -> Result<(Option<User>, Option<User>), TokenStoreError> {
         let _guard = self.persistent_update()?;
-        let s = self.accounts_unlocked()?;
+        let s = self.load_accounts_unlocked(LegacyRead::Observe)?;
         Ok((
             s.store.credentials.and_then(|c| c.user),
             s.player.credentials.and_then(|c| c.user),
@@ -414,7 +486,7 @@ impl TokenManager {
         &self,
     ) -> Result<(bool, Vec<String>, Option<String>), TokenStoreError> {
         let _guard = self.persistent_update()?;
-        let s = self.accounts_unlocked()?;
+        let s = self.load_accounts_unlocked(LegacyRead::Observe)?;
         Ok((
             s.remember_accounts,
             s.saved.into_keys().collect(),
@@ -905,6 +977,84 @@ mod login_tests {
             },
             HashMap::from([(PASSPORT_STS.into(), Token::Compact(n.into()))]),
         )
+    }
+    #[test]
+    fn reauthentication_never_materializes_a_missing_v2_record() {
+        let b = Arc::new(MemoryBackend::default());
+        let m = TokenManager::new(b.clone(), Arc::new(MemoryBackend::default()));
+        let legacy = br#"{"user":{"puid":"fixture","username":"fixture"},"tokens":{"http://Passport.NET/STS":"legacy-fixture"}}"#;
+        b.set(keys::USER_SESSION, legacy).unwrap();
+        m.save_device_token(PASSPORT_STS.into(), Token::Compact("fixture-device".into())).unwrap();
+        let device = b.get(keys::DEVICE_TOKENS).unwrap();
+        for role in [AccountRole::License, AccountRole::Xbox] {
+            assert!(matches!(m.check_role_reauthentication(role), Err(TokenStoreError::SessionChanged)));
+            assert!(matches!(m.begin_role_reauthentication(role), Err(TokenStoreError::SessionChanged)));
+            assert_eq!(b.get(ACCOUNT_STATE).unwrap(), None);
+            assert_eq!(b.get(keys::USER_SESSION).unwrap().as_deref(), Some(legacy.as_slice()));
+            assert_eq!(b.get(keys::DEVICE_TOKENS).unwrap(), device);
+        }
+
+        let (user, tickets) = creds("fixture");
+        m.save_user_session(user, tickets).unwrap();
+        let (attempt, _) = m.begin_role_reauthentication(AccountRole::License).unwrap();
+        b.remove(ACCOUNT_STATE).unwrap();
+        let (user, tickets) = creds("fixture");
+        assert!(matches!(m.complete_role_login(&attempt, user, tickets), Err(TokenStoreError::SessionChanged)));
+        assert_eq!(b.get(ACCOUNT_STATE).unwrap(), None);
+        assert_eq!(b.get(keys::USER_SESSION).unwrap().as_deref(), Some(legacy.as_slice()));
+        assert_eq!(b.get(keys::DEVICE_TOKENS).unwrap(), device);
+    }
+
+    #[test]
+    fn reauthentication_preserves_old_role_on_cancel_and_wrong_identity() {
+        let b=Arc::new(MemoryBackend::default());
+        let m=TokenManager::new(b.clone(),Arc::new(MemoryBackend::default()));
+        m.save_device_token(PASSPORT_STS.into(),Token::Compact("device".into())).unwrap();
+        assert!(m.begin_role_reauthentication(AccountRole::License).is_err());
+        assert!(b.get(ACCOUNT_STATE).unwrap().is_none());
+        let (u,t)=creds("owner");m.save_user_session(u,t).unwrap();
+        let (u,t)=creds("player");m.save_player_session(u,t).unwrap();
+        let before=b.get(ACCOUNT_STATE).unwrap();
+        let (cancelled,_)=m.begin_role_reauthentication(AccountRole::License).unwrap();
+        assert_eq!(b.get(ACCOUNT_STATE).unwrap(),before);drop(cancelled);
+        assert_eq!(b.get(ACCOUNT_STATE).unwrap(),before);
+        let (attempt,_)=m.begin_role_reauthentication(AccountRole::License).unwrap();
+        let (u,t)=creds("other");assert!(m.complete_role_login(&attempt,u,t).is_err());
+        assert_eq!(b.get(ACCOUNT_STATE).unwrap(),before);
+        let (mut u,t)=creds("new-alias");u.puid="owner".into();m.complete_role_login(&attempt,u,t).unwrap();
+        assert_eq!(m.get_license_user().unwrap().puid,"owner");
+        assert_eq!(m.get_license_user().unwrap().username,"new-alias");
+        assert_eq!(m.get_player_user().unwrap().unwrap().username,"player");
+        let (u,t)=creds("owner");assert!(m.complete_role_login(&attempt,u,t).is_err());
+    }
+    #[test]
+    fn reauthentication_rejects_changed_epoch_or_device_without_overwriting_it() {
+        let b=Arc::new(MemoryBackend::default());let m=TokenManager::new(b.clone(),Arc::new(MemoryBackend::default()));
+        m.save_device_token(PASSPORT_STS.into(),Token::Compact("device".into())).unwrap();
+        let (u,t)=creds("owner");m.save_user_session(u,t).unwrap();
+        let (attempt,_)=m.begin_role_reauthentication(AccountRole::License).unwrap();
+        let (u,t)=creds("owner");m.save_user_session(u,t).unwrap();let current=b.get(ACCOUNT_STATE).unwrap();
+        let (u,t)=creds("owner");assert!(m.complete_role_login(&attempt,u,t).is_err());assert_eq!(b.get(ACCOUNT_STATE).unwrap(),current);
+        let (attempt,_)=m.begin_role_reauthentication(AccountRole::License).unwrap();
+        m.save_device_token(PASSPORT_STS.into(),Token::Compact("changed-device".into())).unwrap();
+        let (u,t)=creds("owner");assert!(m.complete_role_login(&attempt,u,t).is_err());assert_eq!(b.get(ACCOUNT_STATE).unwrap(),current);
+    }
+    #[test]
+    fn reauthentication_failed_write_keeps_the_existing_record() {
+        struct Fault{data:MemoryBackend,fail:std::sync::atomic::AtomicBool}
+        impl TokenBackend for Fault {
+            fn get(&self,k:&str)->Result<Option<Vec<u8>>,TokenStoreError>{self.data.get(k)}
+            fn set(&self,k:&str,v:&[u8])->Result<(),TokenStoreError>{
+                if k==ACCOUNT_STATE&&self.fail.load(std::sync::atomic::Ordering::SeqCst){return Err(std::io::Error::other("synthetic pre-commit failure").into());}
+                self.data.set(k,v)
+            }
+            fn remove(&self,k:&str)->Result<(),TokenStoreError>{self.data.remove(k)}
+        }
+        let b=Arc::new(Fault{data:MemoryBackend::default(),fail:false.into()});let m=TokenManager::new(b.clone(),Arc::new(MemoryBackend::default()));
+        m.save_device_token(PASSPORT_STS.into(),Token::Compact("device".into())).unwrap();let (u,t)=creds("owner");m.save_user_session(u,t).unwrap();
+        let before=b.get(ACCOUNT_STATE).unwrap();let (attempt,_)=m.begin_role_reauthentication(AccountRole::License).unwrap();
+        b.fail.store(true,std::sync::atomic::Ordering::SeqCst);let (u,t)=creds("owner");assert!(m.complete_role_login(&attempt,u,t).is_err());
+        assert_eq!(b.get(ACCOUNT_STATE).unwrap(),before);
     }
     #[test]
     fn account_state_pending_login_is_role_bound_and_device_revocation_wins() {

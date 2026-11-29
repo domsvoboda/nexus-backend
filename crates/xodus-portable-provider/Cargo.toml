@@ -1,0 +1,25 @@
+[package]
+name = "xodus-portable-provider"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98.0"
+publish = false
+description = "Explicitly selected portable encrypted credential provider for Nexus Backend"
+license = "GPL-3.0-only"
+
+# Integration crate: real `xodus::tokens::store::TokenBackend` implementation
+# around the frozen `nexus-portable-credentials` store.
+#
+# Default feature set keeps the ORIGINAL production keychain behaviour: this crate
+# only supplies an alternative backend that must be selected explicitly.
+
+[dependencies]
+xodus = { path = "../xodus", default-features = false }
+nexus-portable-credentials = { path = "../nexus-portable-credentials" }
+libc = "=0.2.189"
+
+[features]
+default = []
+
+[dev-dependencies]
+# Synthetic tests only; no network, no keyring, no real credentials.
