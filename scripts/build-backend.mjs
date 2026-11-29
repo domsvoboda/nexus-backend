@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { availableParallelism } from 'node:os';
-import { validateBuildConfig } from './source-contract.mjs';
+import { backendDistribution } from './source-contract.mjs';
 import { backendOfflineCargoConfig, backendSourceArchiveArgs } from './backend-source-archive.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -16,12 +16,11 @@ const output = path.resolve(option('--output', 'backend-release'));
 const target = path.resolve(option('--target-dir', path.join(work, 'target')));
 const lockBytes = await fs.readFile(path.join(root, 'build-config.json'));
 const lock = JSON.parse(lockBytes);
-const authUi = 'electron';
-const features = ['--no-default-features'];
-const archSuffix = { x64: 'x86_64', arm64: 'aarch64' }[process.arch];
-if (process.platform !== 'linux' || !archSuffix) throw Error('Build the backend on Linux x86_64 or aarch64');
+const distribution = backendDistribution(lock);
+const { authUi, cargoFeatures: features } = distribution;
+const archSuffix = distribution.architectures[process.arch];
+if (process.platform !== 'linux' || !archSuffix) throw Error('Unsupported platform or architecture for this backend channel');
 const sha = (data, algorithm = 'sha256') => createHash(algorithm).update(data).digest('hex');
-validateBuildConfig(lock);
 const git = args => execFileSync('git', args, {cwd:root, encoding:'utf8'}).trim();
 const commit = git(['rev-parse', 'HEAD']);
 if (!/^[a-f0-9]{40}$/.test(commit) || git(['status', '--porcelain', '--untracked-files=no']))
@@ -44,18 +43,34 @@ const rustc = command('rustc', ['--version'], true).trim();
 if (!rustc.startsWith(`rustc ${lock.rust} `)) throw Error(`Use the locked Rust toolchain ${lock.rust}`);
 command(process.execPath, [path.join(source, 'scripts/test-backend.mjs'), ...offline]);
 command('cargo', ['build', '--release', '--locked', ...offline, ...features, '-p', 'xodus-cli', '-p', 'xodus-service']);
-const cli = path.join(target, 'release/xodus-cli');
-for (const name of ['xodus-cli', 'xodus-service']) {
-  const file = await fs.open(path.join(target, 'release', name), 'r');
+const name = `${distribution.packagePrefix}-${lock.version}-linux-${archSuffix}`;
+const bundle = path.join(work, name);
+await fs.mkdir(bundle);
+const files = {};
+for (const file of ['xodus-cli', 'xodus-service', 'LICENSE']) {
+  const origin = file === 'LICENSE' ? path.join(source, file) : path.join(target, 'release', file);
+  const staged = path.join(bundle, file);
+  await fs.copyFile(origin, staged);
+  if (file !== 'LICENSE') await fs.chmod(staged, 0o755);
+  files[file] = sha(await fs.readFile(staged));
+}
+const cli = path.join(bundle, 'xodus-cli');
+for (const binary of ['xodus-cli', 'xodus-service']) {
+  const staged = path.join(bundle, binary);
+  const file = await fs.open(staged, 'r');
   const header = Buffer.alloc(64);
   try { await file.read(header, 0, header.length, 0); } finally { await file.close(); }
   if (header.subarray(0,4).toString('hex') !== '7f454c46' || header[4] !== 2 || header[5] !== 1 || header.readUInt16LE(18) !== {x64:62,arm64:183}[process.arch])
-    throw Error('Backend ELF architecture mismatch: ' + name);
+    throw Error('Backend ELF architecture mismatch: ' + binary);
+  const libraries = command('readelf', ['-d', staged], true);
+  if (/lib(?:gtk|webkit|soup|javascriptcore)/i.test(libraries)) throw Error(`Headless ${binary} links a native webview library`);
+  if (distribution.nexus && /lib(?:dbus-1|X11)\.so/.test(libraries)) throw Error(`Portable ${binary} links a desktop keyring library`);
 }
 const help = command(cli, ['--help'], true);
-if (authUi === 'electron' && !help.includes('--external-webview-stdio')) throw Error('External sign-in capability missing');
-if (authUi === 'electron' && /lib(?:gtk|webkit|soup|javascriptcore)/i.test(command('readelf', ['-d', cli], true))) throw Error('Headless CLI links a native webview library');
-for (const name of ['account', 'login', 'logout', 'download', 'streaming', 'run', 'offline-pc', 'resolve-package', 'game-activity', 'achievements', 'social', 'keyring-unlock', 'keyring-create', 'keyring-session-stop']) {
+if (!help.includes('--external-webview-stdio')) throw Error('External sign-in capability missing');
+const commands = ['account', 'login', 'logout', 'download', 'streaming', 'run', 'offline-pc', 'resolve-package', 'game-activity', 'achievements', 'social'];
+if (!distribution.nexus) commands.push('keyring-unlock', 'keyring-create', 'keyring-session-stop');
+for (const name of commands) {
   if (!new RegExp(`^\\s{2}${name}\\s{2,}`, 'm').test(help)) throw Error(`Backend lacks ${name}`);
 }
 if (!command(cli, ['run', '--help'], true).includes('--materialize-chain')) throw Error('Launch-chain support missing');
@@ -68,16 +83,31 @@ if (!streamingHelp.includes('Nexus capabilities: update-recovery-v1')) throw Err
 for (const flag of ['--progress-json', '--control-stdin', '--selected-content-id', '--download-limit-kib']) {
   if (!streamingHelp.includes(flag)) throw Error(`Structured download capability missing: ${flag}`);
 }
-// xodus-service has no --help parser; running it would access keychain/network.
-const name = `xodus-nexus-backend-${lock.version}-linux-${archSuffix}`;
-const bundle = path.join(work, name);
-await fs.mkdir(bundle);
-const files = {};
-for (const file of ['xodus-cli', 'xodus-service', 'LICENSE']) {
-  const origin = file === 'LICENSE' ? path.join(source, file) : path.join(target, 'release', file);
-  await fs.copyFile(origin, path.join(bundle, file));
-  if (file !== 'LICENSE') await fs.chmod(path.join(bundle, file), 0o755);
-  files[file] = sha(await fs.readFile(origin));
+// xodus-service has no --help parser; validate it without starting a service or authentication.
+if (distribution.nexus) {
+  if (command(cli, ['--version'], true).trim() !== `xodus-cli ${lock.version}`) throw Error('CLI package version mismatch');
+  const home = await fs.mkdtemp(path.join(work, 'nexus-provider-fixture-'));
+  const env = {
+    ...Object.fromEntries(['HOME','XDG_CONFIG_HOME','XDG_STATE_HOME','XDG_DATA_HOME','XDG_CACHE_HOME','XDG_RUNTIME_DIR','TMPDIR'].map(key => [key,home])),
+    DBUS_SESSION_BUS_ADDRESS: `unix:path=${path.join(home, 'absent-bus')}`,
+    SSL_CERT_FILE: path.join(home, 'absent-ca-file'),
+    SSL_CERT_DIR: path.join(home, 'absent-ca-dir'),
+  };
+  const query = (...args) => JSON.parse(execFileSync(cli, ['--credential-store','portable','--profile','ci-fixture',...args], {
+    cwd: home, encoding: 'utf8', timeout: 5000, maxBuffer: 65536, env,
+  }));
+  const noWrites = async () => {
+    if ((await fs.readdir(home)).length !== 0) throw Error('The read-only backend probe wrote to the empty fixture');
+  };
+  const view = query('--provider-status');
+  if (view.schema !== 1 || view.provider !== 'portable' || view.state !== 'ready' || view.code !== 'credential-provider-ready')
+    throw Error('Portable provider probe failed');
+  await noWrites();
+  const account = query('account', '--json');
+  if (account.stored !== false || account.username !== null || account.player !== null)
+    throw Error('Portable read-only account probe failed');
+  await noWrites();
+  await fs.rmdir(home);
 }
 command('tar', ['-cJf', path.join(output, `${name}.tar.xz`), '-C', work, name]);
 // Include vendored registry/Git dependency sources and offline Cargo config,
@@ -99,7 +129,7 @@ for (const archive of [`${name}.tar.xz`, `${name}-source.tar.xz`]) {
   await fs.writeFile(path.join(output, archive.replace('.tar.xz', '.sha512sum')), `${sha(await fs.readFile(path.join(output, archive)), 'sha512')}  ${archive}\n`);
 }
 const manifest = {
-  schema: 2, sourceRepository: lock.repository, version: lock.version, commit, recipeSha256: sha(lockBytes), compatibility: lock.compatibility, authUi,
+  schema: 2, sourceRepository: lock.repository, version: lock.version, commit, recipeSha256: sha(lockBytes), compatibility: lock.compatibility, authUi, ...distribution.accountFields,
   platform: 'linux', arch: process.arch, archive: `${name}.tar.xz`,
   archiveSha512: sha(await fs.readFile(path.join(output, `${name}.tar.xz`)), 'sha512'), files,
   rustc, glibc: command('getconf', ['GNU_LIBC_VERSION'], true).trim(),

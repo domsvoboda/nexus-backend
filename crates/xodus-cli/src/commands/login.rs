@@ -2,7 +2,7 @@ use std::process::ExitCode;
 
 use xodus::models::live::{DAProperty, ExchangeUserTokenOutcome};
 use xodus::models::{secrets, soap};
-use xodus::tokens::TokenManager;
+use xodus::tokens::{AccountRole, PASSPORT_STS, TokenManager, session};
 
 use crate::webview;
 
@@ -12,10 +12,20 @@ const USER_AUTH_SCOPE: &str = "scope=service::user.auth.xboxlive.com::MBI_SSL&ap
 
 /// `player` signs in the separate Xbox player account instead of the account
 /// that owns the games or subscription.
-pub async fn run(client: &reqwest::Client, tokens: &TokenManager, player: bool) -> ExitCode {
+pub async fn run(client: &reqwest::Client, tokens: &TokenManager, player: bool, reauth: bool) -> ExitCode {
     super::subscription::clear();
-    let role=if player {xodus::tokens::AccountRole::Xbox}else{xodus::tokens::AccountRole::License};
-    let (attempt,token)=match tokens.begin_role_login(role){Ok(value)=>value,Err(error)=>{error.report();return ExitCode::FAILURE;}};
+    let role = if player { AccountRole::Xbox } else { AccountRole::License };
+    if reauth {
+        // Unlike first login, never provision/replace a missing device or migrate
+        // credentials. Renewal of the SAME existing device does not clear roles.
+        if let Err(error) = tokens.check_role_reauthentication(role) {
+            error.report();
+            return ExitCode::FAILURE;
+        }
+        if let Err(error)=xodus::tokens::device::refresh_existing_device_credentials(client,tokens).await {error.report();return ExitCode::FAILURE;}
+    }
+    let pending=if reauth {tokens.begin_role_reauthentication(role)}else{tokens.begin_role_login(role)};
+    let (attempt,token)=match pending {Ok(value)=>value,Err(error)=>{error.report();return ExitCode::FAILURE;}};
     let secrets::Token::Legacy(token) = token else {
         eprintln!("Invalid STS token");
         return ExitCode::FAILURE;
@@ -36,45 +46,62 @@ pub async fn run(client: &reqwest::Client, tokens: &TokenManager, player: bool) 
         eprintln!("Sign-in did not complete.");
         return ExitCode::FAILURE;
     };
-    let issued_tokens = match body {
-        soap::BodyContent::RequestSecurityTokenResponseCollection(collection) => {
-            collection.security_tokens
-        }
-        soap::BodyContent::RequestSecurityTokenResponse(token) => vec![*token],
-        _ => {
-            eprintln!("Microsoft returned an unsupported sign-in response.");
+    let issued = match login_credentials(body, player) {
+        Ok(issued) => issued,
+        Err(error) => {
+            eprintln!("{error}");
             return ExitCode::FAILURE;
         }
     };
-
-    if issued_tokens.is_empty() {
-        return ExitCode::FAILURE;
-    }
-    let mut issued = std::collections::HashMap::new();
-    for token in issued_tokens {
-        let address = token.applies_to.endpoint_reference.address.clone();
-        let token = match secrets::Token::try_from(token) {
-            Ok(token) => token,
-            Err(error) => {
-                eprintln!("{error}");
-                return ExitCode::FAILURE;
-            }
-        };
-        let address = if let secrets::Token::Legacy(legacy) = &token {
-            legacy.key_name.clone().unwrap_or(address)
-        } else {
-            address
-        };
-        issued.insert(address, token);
-    }
     let saved=tokens.complete_role_login(&attempt,user,issued);
     if let Err(error) = saved {
         error.report();
         return ExitCode::FAILURE;
     }
-
     ExitCode::SUCCESS
 }
+
+fn login_credentials(
+    body: soap::BodyContent,
+    player: bool,
+) -> Result<std::collections::HashMap<String, secrets::Token>, &'static str> {
+    let issued_tokens = match body {
+        soap::BodyContent::RequestSecurityTokenResponseCollection(collection) => {
+            collection.security_tokens
+        }
+        soap::BodyContent::RequestSecurityTokenResponse(token) => vec![*token],
+        _ => return Err("Microsoft returned an unsupported sign-in response."),
+    };
+    if issued_tokens.is_empty() {
+        return Err("Microsoft returned no sign-in credentials.");
+    }
+    let mut issued = std::collections::HashMap::new();
+    for token in issued_tokens {
+        let address = token.applies_to.endpoint_reference.address.clone();
+        let token = secrets::Token::try_from(token).map_err(|_| "Microsoft returned an incomplete sign-in credential.")?;
+        let address = if let secrets::Token::Legacy(legacy) = &token {
+            legacy.key_name.clone().unwrap_or(address)
+        } else {
+            address
+        };
+        if !player && address == PASSPORT_STS && issued.contains_key(PASSPORT_STS) {
+            return Err("Microsoft returned conflicting Store sign-in credentials.");
+        }
+        issued.insert(address, token);
+    }
+    // Library and content sessions read this exact credential. Do not occupy
+    // the Store slot with a player-only result and prevent a clean retry.
+    if !player && !issued.get(PASSPORT_STS).is_some_and(|t| {
+        session::state(t, chrono::Utc::now()) == session::State::Current
+    }) {
+        return Err("Microsoft did not return a current Store account credential. Sign in again.");
+    }
+    Ok(issued)
+}
+
+#[cfg(test)]
+#[path = "login_result_tests.rs"]
+mod login_result_tests;
 
 struct LoginHandler {
     client: reqwest::Client,

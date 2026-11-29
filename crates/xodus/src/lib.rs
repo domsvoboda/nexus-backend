@@ -2,11 +2,11 @@ pub mod api;
 pub mod auth;
 pub mod clep;
 pub mod hardware;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "linux-keyring"))]
 mod keyring_persistence;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "linux-keyring"))]
 pub mod keyring_session;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "linux-keyring"))]
 pub mod keyring_unlock;
 pub mod licensing;
 pub mod models;
