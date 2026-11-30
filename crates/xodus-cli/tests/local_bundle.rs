@@ -448,3 +448,25 @@ fn framework_mismatches_and_missing_dependencies_are_rejected() {
         assert!(!dest.exists());
     }
 }
+
+#[test]
+fn separate_resources_require_explicit_embedded_resource_choice() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().join("app.appx");
+    archive(&app, &[("AppxManifest.xml", br#"<Package><Identity Name="Test.App" Publisher="CN=Test" Version="1.0.0.0" ProcessorArchitecture="x64"/><Applications><Application Id="App" Executable="Test.exe"/></Applications></Package>"#), ("Test.exe", b"fixture")]);
+    let resource = dir.path().join("resource.appx");
+    archive(&resource, &[("AppxManifest.xml", b"<Package/>")]);
+    let app = fs::read(app).unwrap();
+    let resource = fs::read(resource).unwrap();
+    let bundle = dir.path().join("test.appxbundle");
+    archive(&bundle, &[("AppxMetadata/AppxBundleManifest.xml", br#"<Bundle><Identity Name="Test.App" Publisher="CN=Test" Version="1.0.0.0"/><Packages><Package Type="application" Architecture="x64" Version="1.0.0.0" FileName="app.appx"/><Package Type="resource" Architecture="neutral" Version="1.0.0.0" FileName="resource.appx"/></Packages></Bundle>"#), ("app.appx", &app), ("resource.appx", &resource)]);
+    let dest = dir.path().join("install");
+    let cli = env!("CARGO_BIN_EXE_xodus-cli");
+    let denied = Command::new(cli).args(["install-bundle", bundle.to_str().unwrap(), dest.to_str().unwrap(), "--allow-unsigned"]).output().unwrap();
+    assert!(!denied.status.success());
+    assert!(!dest.exists());
+    let accepted = Command::new(cli).args(["install-bundle", bundle.to_str().unwrap(), dest.to_str().unwrap(), "--allow-unsigned", "--embedded-resources-only"]).output().unwrap();
+    assert!(accepted.status.success(), "{}", String::from_utf8_lossy(&accepted.stderr));
+    let state: serde_json::Value = serde_json::from_slice(&fs::read(dest.join(".xodus-bundle.json")).unwrap()).unwrap();
+    assert_eq!(state["embedded_resources_only"], true);
+}
