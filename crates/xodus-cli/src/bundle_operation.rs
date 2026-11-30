@@ -3,15 +3,65 @@ use std::{
     io::{self, Read, Write},
     process::{Command, ExitStatus},
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 
 #[derive(Clone, Default)]
-pub(crate) struct Cancellation(Arc<AtomicBool>);
+pub(crate) struct Cancellation(Arc<AtomicBool>, Option<Arc<Mutex<Finalization>>>);
+
+// Scoped to synchronous package work. Output and sequence are shared with the
+// transfer reporter so both streams retain one strictly ordered protocol.
+struct Finalization {
+    output: Arc<Mutex<Box<dyn Write + Send>>>,
+    sequence: Arc<AtomicU64>,
+    downloaded: u64,
+    stage: &'static str,
+    completed: u64,
+    total: Option<u64>,
+    last: Instant,
+}
+impl Finalization {
+    fn emit(&mut self) {
+        let mut output = self.output.lock().unwrap();
+        let record = serde_json::json!({"schema":2,"event":"progress",
+            "sequence":self.sequence.fetch_add(1, Ordering::Relaxed),"phase":"finalizing",
+            "completedBytes":self.downloaded,"totalBytes":null,"bytesPerSecond":0,
+            "package":null,"paused":false,"canPause":false,
+            "finalization":{"stage":self.stage,"completedBytes":self.completed,"totalBytes":self.total}});
+        let _ = writeln!(output, "NEXUS_BUNDLE_PROGRESS {record}");
+        let _ = output.flush();
+        self.last = Instant::now();
+    }
+}
 impl Cancellation {
+    pub fn stage(&self, stage: &'static str, total: Option<u64>) {
+        if let Some(reporter) = &self.1 {
+            let mut reporter = reporter.lock().unwrap();
+            reporter.stage = stage;
+            reporter.completed = 0;
+            reporter.total = total;
+            reporter.emit();
+        }
+    }
+    pub fn advance(&self, bytes: u64) {
+        if let Some(reporter) = &self.1 {
+            let mut reporter = reporter.lock().unwrap();
+            // Metadata reads can reuse the cancellation handle between measured
+            // operations. Never add them to a finished stage or emit a counter
+            // beyond a declared size when malformed input is about to fail.
+            let Some(total) = reporter.total else { return; };
+            if reporter.completed >= total { return; }
+            let Some(completed) = reporter.completed.checked_add(bytes).filter(|count| *count <= total) else { return; };
+            reporter.completed = completed;
+            if reporter.last.elapsed() >= Duration::from_millis(250)
+                || reporter.total == Some(reporter.completed) {
+                reporter.emit();
+            }
+        }
+    }
     pub fn cancel(&self) {
         self.0.store(true, Ordering::Relaxed);
     }
@@ -38,6 +88,23 @@ impl Cancellation {
             }
             to.write_all(&buffer[..count])?;
             bytes += count as u64;
+            self.advance(count as u64);
+        }
+    }
+    /// Hash exactly the bytes written, avoiding a second full read of the output.
+    pub fn copy_hashed(&self, from: &mut impl Read, to: &mut impl Write) -> io::Result<(u64, String)> {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        let mut bytes = 0;
+        let mut buffer = [0; 256 * 1024];
+        loop {
+            self.check().map_err(io::Error::other)?;
+            let count = from.read(&mut buffer)?;
+            if count == 0 { return Ok((bytes, format!("{:x}", hash.finalize()))); }
+            to.write_all(&buffer[..count])?;
+            hash.update(&buffer[..count]);
+            bytes += count as u64;
+            self.advance(count as u64);
         }
     }
     pub fn verify(&self, command: &mut Command) -> io::Result<ExitStatus> {
@@ -47,6 +114,7 @@ impl Cancellation {
         };
         use std::os::unix::process::CommandExt;
         self.check().map_err(io::Error::other)?;
+        self.stage("verifying", None);
         let mut child = command.process_group(0).spawn()?;
         loop {
             if self.check().is_err() {
@@ -77,8 +145,8 @@ enum DownloadControl {
 }
 
 pub(crate) struct Progress {
-    output: Option<Box<dyn Write>>,
-    sequence: u64,
+    output: Option<Arc<Mutex<Box<dyn Write + Send>>>>,
+    sequence: Arc<AtomicU64>,
     version: u8,
     phase: &'static str,
     paused: bool,
@@ -90,12 +158,12 @@ pub(crate) struct Progress {
 }
 impl Progress {
     pub fn new(enabled: bool) -> Self {
-        Self::with_output(enabled.then(|| Box::new(io::stdout()) as Box<dyn Write>))
+        Self::with_output(enabled.then(|| Box::new(io::stdout()) as Box<dyn Write + Send>))
     }
-    pub fn with_output(output: Option<Box<dyn Write>>) -> Self {
+    pub fn with_output(output: Option<Box<dyn Write + Send>>) -> Self {
         Self {
-            output,
-            sequence: 0,
+            output: output.map(|writer| Arc::new(Mutex::new(writer))),
+            sequence: Arc::new(AtomicU64::new(0)),
             version: 1,
             phase: "preparing",
             paused: false,
@@ -105,6 +173,13 @@ impl Progress {
             sample_bytes: 0,
             sample_at: Instant::now(),
         }
+    }
+    pub fn finalization(&self, control: &Cancellation) -> Cancellation {
+        let reporter = if self.version == 2 { self.output.as_ref().map(|output| {
+            Arc::new(Mutex::new(Finalization { output: output.clone(), sequence: self.sequence.clone(),
+                downloaded: self.bytes, stage: "verifying", completed: 0, total: None, last: Instant::now() }))
+        }) } else { None };
+        Cancellation(control.0.clone(), reporter)
     }
     pub fn with_version(mut self, version: u8) -> Self {
         self.version = version;
@@ -208,8 +283,9 @@ impl Progress {
             0
         };
         if let Some(output) = &mut self.output {
+            let mut output = output.lock().unwrap();
             let total = matches!(phase, "complete").then_some(self.bytes);
-            let mut record = serde_json::json!({"schema":self.version,"event":"progress","sequence":self.sequence,"phase":phase,
+            let mut record = serde_json::json!({"schema":self.version,"event":"progress","sequence":self.sequence.fetch_add(1, Ordering::Relaxed),"phase":phase,
                 "completedBytes":self.bytes,"totalBytes":total,"bytesPerSecond":rate});
             if self.version == 2 {
                 record["package"] = serde_json::json!(self.package);
@@ -222,7 +298,6 @@ impl Progress {
             let _ = writeln!(output, "NEXUS_BUNDLE_PROGRESS {record}");
             let _ = output.flush();
         }
-        self.sequence += 1;
         self.sample_bytes = self.bytes;
         self.sample_at = Instant::now();
     }
@@ -234,5 +309,29 @@ impl Progress {
         if self.sample_at.elapsed() >= Duration::from_millis(250) {
             self.phase("downloading");
         }
+    }
+}
+
+#[cfg(test)]
+mod finalization_tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    #[test]
+    fn copy_hashes_exact_output_and_preserves_cancellation_and_write_errors() {
+        let bytes = vec![42u8; 700_000];
+        let mut output = Vec::new();
+        let control = Cancellation::default();
+        let (count, hash) = control.copy_hashed(&mut bytes.as_slice(), &mut output).unwrap();
+        assert_eq!(count, bytes.len() as u64);
+        assert_eq!(output, bytes);
+        assert_eq!(hash, format!("{:x}", Sha256::digest(&output)));
+        control.cancel();
+        assert!(control.copy_hashed(&mut bytes.as_slice(), &mut Vec::new()).is_err());
+        struct BrokenWriter;
+        impl Write for BrokenWriter {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> { Err(io::Error::other("fixture write failure")) }
+            fn flush(&mut self) -> io::Result<()> { Ok(()) }
+        }
+        assert!(Cancellation::default().copy_hashed(&mut bytes.as_slice(), &mut BrokenWriter).is_err());
     }
 }

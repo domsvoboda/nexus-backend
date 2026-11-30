@@ -28,7 +28,7 @@ jobs:
       - name: Install native test libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config libssl-dev protobuf-compiler libdbus-1-dev dbus-daemon libglib2.0-0 tar xz-utils
+          sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config libssl-dev protobuf-compiler libdbus-1-dev dbus-daemon libglib2.0-0 tar xz-utils python3-cryptography
       - uses: Swatinem/rust-cache@v2
       - name: Run account-free native regression tests
         run: node scripts/test-backend.mjs

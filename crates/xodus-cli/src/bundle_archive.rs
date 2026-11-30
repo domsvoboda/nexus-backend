@@ -1,18 +1,14 @@
 //! APPXBUNDLE container interpretation and its verification/resource evidence.
 //! Prepared layouts, dependency closure, inventories and publication live in the parent.
 use super::*;
-
-type Elements = Vec<(String, BTreeMap<String, String>)>;
+use super::package_archive::{copy_member, read_entry, validate_archive};
+use zip::ZipArchive;
 
 pub(super) struct BundleArchive {
     outer: ZipArchive<File>,
-    bundle: Elements,
     bundle_bytes: Vec<u8>,
     payload: tempfile::NamedTempFile,
-    name: String,
-    publisher: String,
-    version: String,
-    architecture: String,
+    pub(super) application_identity: ApplicationIdentity,
     outer_size: u64,
     expanded: u64,
     pub(super) application_size: u64,
@@ -117,13 +113,11 @@ impl BundleArchive {
         let architecture = required(selected, "Architecture")?.to_string();
         Ok(Self {
             outer,
-            bundle,
             bundle_bytes,
             payload,
-            name,
-            publisher,
-            version,
-            architecture,
+            application_identity: ApplicationIdentity {
+                name, publisher, version, architecture,
+            },
             outer_size,
             expanded,
             application_size: app_size,
@@ -132,20 +126,6 @@ impl BundleArchive {
 
     pub(super) fn application(&self) -> Result<ZipArchive<File>> {
         Ok(ZipArchive::new(self.payload.reopen()?)?)
-    }
-
-    pub(super) fn validate_application(&self, id: &BTreeMap<String, String>) -> Result<()> {
-        validate_version(&self.version)?;
-        if required(id, "Name")? != self.name
-            || required(id, "Publisher")? != self.publisher
-            || required(id, "Version")? != self.version
-        {
-            return Err("bundle and application identities differ".into());
-        }
-        if !required(id, "ProcessorArchitecture")?.eq_ignore_ascii_case(&self.architecture) {
-            return Err("application architecture mismatch".into());
-        }
-        Ok(())
     }
 
     pub(super) fn verify(
@@ -184,28 +164,22 @@ impl BundleArchive {
         Ok(())
     }
 
-    pub(super) fn prepare_resources(
+    pub(super) fn resource_bundle(&self) -> &[u8] {
+        &self.bundle_bytes
+    }
+
+    pub(super) fn extract_resource(
         &mut self,
-        stage: &Path,
+        member: &str,
+        root: &Path,
         work: &Path,
-        state: &mut Installed,
-        app: &mut ZipArchive<File>,
         control: &Cancellation,
-    ) -> Result<()> {
-        state.resources =
-            resources::prepare(&self.bundle, &mut self.outer, stage, work, state, control)?;
-        if !state.resources.is_empty() {
-            if app
-                .file_names()
-                .any(|n| archive_path(n).is_ok_and(|p| p == Path::new("resources.pri")))
-            {
-                resources::validate_application_pri(app)?;
-            }
-            state.schema = 4;
-            fs::write(stage.join("resource-bundle.xml"), &self.bundle_bytes)?;
-            state.resource_bundle_sha256 =
-                Some(format!("{:x}", Sha256::digest(&self.bundle_bytes)));
-        }
-        Ok(())
+    ) -> Result<(PreparedLayout, String)> {
+        let payload = copy_member(&mut self.outer, member, work, control)?;
+        let hash = hash_file_controlled(payload.path(), control)?;
+        let mut archive = ZipArchive::new(payload.reopen()?)?;
+        let size = validate_archive(&mut archive, control)?;
+        require_space(work, size)?;
+        Ok((package_archive::extract_layout(&mut archive, root, control)?, hash))
     }
 }

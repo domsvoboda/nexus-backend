@@ -24,3 +24,4 @@ pub mod proto {
 }
 
 pub mod store_license;
+pub mod package_identity;

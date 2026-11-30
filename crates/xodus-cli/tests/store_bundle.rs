@@ -7,6 +7,14 @@ fn package_commands_advertise_only_implemented_formats_without_accounts() {
         ("install-package", "package-install-v1"),
         ("install-store-package", "store-package-install-v1"),
         ("install-store-package", "store-appx-install-v1"),
+        ("install-store-package", "store-eappxbundle-install-v1"),
+        ("install-store-package", "store-eappx-install-v1"),
+        ("inspect-package", "eappx-launch-v1"),
+        ("prepare-package-launch", "eappx-launch-v1"),
+        ("run-package", "eappx-launch-v1"),
+        ("inspect-package", "eappxbundle-launch-v1"),
+        ("prepare-package-launch", "eappxbundle-launch-v1"),
+        ("run-package", "eappxbundle-launch-v1"),
         ("resolve-package", "store-package-selection-v1"),
         ("inspect-package", "package-install-v1"),
         ("prepare-package-launch", "package-launch-v1"),
@@ -37,7 +45,7 @@ fn package_commands_advertise_only_implemented_formats_without_accounts() {
     let value: serde_json::Value = serde_json::from_slice(&support.stdout).unwrap();
     assert_eq!(
         value,
-        serde_json::json!({"schema":1,"available":false,"packageFormats":["APPXBUNDLE","APPX"],"storePackageFormats":["APPXBUNDLE","APPX"]})
+        serde_json::json!({"schema":1,"available":false,"packageFormats":["APPXBUNDLE","APPX"],"storePackageFormats":["APPXBUNDLE","APPX","EAPPXBUNDLE","EAPPX"],"authorizedLocalPackageFormats":["EAPPXBUNDLE","EAPPX"]})
     );
 }
 

@@ -87,6 +87,29 @@ def pri(value, language=None, kind=0, key="Greeting", locator=1, schema_referenc
  sections=[schema,decision,map,data]
  names=[b'[mrm_hschema]',b'[mrm_decn_info]',b'[mrm_res_map2_]',b'[mrm_dataitem]']
  return pack(list(zip(names,sections)))
+def sparse_pri(empty_candidate=0):
+ """A populated map followed by an empty slot, with the original candidate intact."""
+ original=pri('sparse resource','en-US',sentinels=True)
+ toc,data=struct.unpack_from('<II',original,16)
+ sections=[]
+ count=struct.unpack_from('<H',original,24)[0]
+ for i in range(count):
+  entry=toc+i*32
+  name=original[entry:entry+16].rstrip(b'\0')
+  offset,size=struct.unpack_from('<II',original,entry+24)
+  body=original[data+offset+32:data+offset+size-8]
+  if name==b'[mrm_res_map2_]':
+   types=struct.unpack_from('<H',body,10)[0]
+   directories=32+types*8
+   header=bytearray(body[:directories])
+   struct.pack_into('<H',header,14,1) # One range group.
+   struct.pack_into('<I',header,16,2) # Populated item and empty slot.
+   item=body[directories+4:directories+8]
+   candidates=body[directories+8:]
+   body=bytes(header)+struct.pack('<HHHH',0,0,2,0)+item+struct.pack('<HH',0,empty_candidate)+candidates
+  sections.append((name,body))
+ return pack(sections)
+
 if __name__=='__main__':
  from pathlib import Path
  dest=Path(__file__).resolve().parent;dest.mkdir(parents=True,exist_ok=True)

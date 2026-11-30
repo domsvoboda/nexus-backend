@@ -3,9 +3,12 @@ use std::{path::Path, process::ExitCode};
 use crate::bundle_operation::{Cancellation, Progress};
 
 #[derive(Clone, Copy)]
-pub(crate) struct StoreScope<'a> { pub accept_appx: bool, pub progress_json: bool, pub progress_version: u8, pub control_stdin: bool, pub market: &'a str, pub content_id: Option<&'a str> }
+pub(crate) struct StoreScope<'a> { pub update: Option<&'a str>, pub archive: Option<&'a str>, pub selected_sku: Option<&'a str>, pub accept_appx: bool, pub progress_json: bool, pub progress_version: u8, pub control_stdin: bool, pub market: &'a str, pub content_id: Option<&'a str> }
 
 fn validate_scope(scope: StoreScope<'_>) -> super::store_delivery::Result<()> {
+    if scope.selected_sku.is_some_and(|s| s.len() != 4 || !s.bytes().all(|b| b.is_ascii_alphanumeric())) { return Err("selected-sku-invalid"); }
+    if scope.update.is_some() && scope.archive.is_some() { return Err("update-requires-fresh-acquisition"); }
+    if scope.archive.is_some() && !scope.accept_appx { return Err("local-archive-requires-package-command"); }
     if scope.control_stdin && (!scope.progress_json || scope.progress_version != 2) { return Err("control-requires-progress-v2"); }
     if scope.market.len() != 2 || !scope.market.bytes().all(|c| c.is_ascii_uppercase()) { return Err("market-invalid"); }
     if scope.content_id.is_some_and(|id| uuid::Uuid::parse_str(id).is_err()) { return Err("selected-content-invalid"); }
@@ -60,11 +63,14 @@ where
         let result = match ctrlc::set_handler(move || signal.cancel()) {
             Ok(()) => async {
                 validate_scope(scope)?;
-                preflight(product, Path::new(destination), tool)?;
+                if scope.update.is_none() { preflight(product, Path::new(destination), tool)?; }
                 control.check()?;
                 let delivery = super::store_delivery::Delivery::new()?;
                 let mut account = SelectedAccount::open(scope.market, (self.0)()?)?;
-                acquire_controlled(product, Path::new(destination), version, tool, &delivery,
+                if scope.archive.is_some() {
+                    account.device_license = Some(account.tokens.get_device_license().map_err(|_| "registered-device-required")?.splicense);
+                }
+                acquire_or_update(product, Path::new(destination), version, tool, &delivery,
                     &mut account, scope, &control, &mut progress).await
             }.await,
             Err(_) => Err("cancellation-unavailable"),
@@ -95,24 +101,27 @@ async fn install_with(
     let mut progress = Progress::new(scope.progress_json).with_version(scope.progress_version);
     let control = Cancellation::default();
     progress.phase("preparing");
-    let result = acquire_controlled(product, destination, version, tool, delivery, account, scope, &control, &mut progress).await;
+    let result = acquire_or_update(product, destination, version, tool, delivery, account, scope, &control, &mut progress).await;
     progress.phase(if result.is_ok() { "complete" } else { "failed" });
     result
 }
 
 #[async_trait::async_trait(?Send)]
-trait Account {
+pub(crate) trait Account {
+    fn begin_encrypted(&mut self) -> super::store_delivery::Result<()> { self.validate() }
+    async fn content_keys(&mut self, _binding: &super::store_delivery::Binding) -> super::store_delivery::Result<eappx::keys::KeyCollection> { Err("content-keys-unavailable") }
     async fn authorize(&mut self, product: &str, sku: &str) -> super::store_delivery::Result<()>;
     fn validate(&self) -> super::store_delivery::Result<()>;
 }
-struct SelectedAccount {
-    tokens: xodus::tokens::TokenManager,
-    snapshot: xodus::tokens::UserTokenSnapshot,
-    client: reqwest::Client,
-    market: String,
+pub(crate) struct SelectedAccount {
+    pub(crate) tokens: xodus::tokens::TokenManager,
+    pub(crate) snapshot: xodus::tokens::UserTokenSnapshot,
+    pub(crate) client: reqwest::Client,
+    pub(crate) market: String,
+    pub(crate) device_license: Option<String>,
 }
 impl SelectedAccount {
-    fn open(
+    pub(crate) fn open(
         market: &str,
         tokens: xodus::tokens::TokenManager,
     ) -> super::store_delivery::Result<Self> {
@@ -134,12 +143,25 @@ impl SelectedAccount {
             snapshot,
             client,
             market: market.into(),
+            device_license: None,
         })
     }
 }
 #[async_trait::async_trait(?Send)]
 impl Account for SelectedAccount {
+    fn begin_encrypted(&mut self) -> super::store_delivery::Result<()> {
+        self.validate()?;
+        self.device_license = Some(self.tokens.get_device_license()
+            .map_err(|_| "registered-device-required")?.splicense);
+        self.validate()
+    }
+    async fn content_keys(&mut self, binding: &super::store_delivery::Binding) -> super::store_delivery::Result<eappx::keys::KeyCollection> {
+        super::encrypted_install::issue_keys(self, binding, &self.market.clone()).await
+    }
     fn validate(&self) -> super::store_delivery::Result<()> {
+        if let Some(expected) = &self.device_license {
+            if self.tokens.get_device_license().map_err(|_| "device-changed")?.splicense != *expected { return Err("device-changed"); }
+        }
         self.tokens
             .validate_user_token_snapshot(&self.snapshot)
             .map_err(|_| "account-changed")
@@ -243,6 +265,25 @@ fn check_collection(
     Ok(())
 }
 
+async fn acquire_or_update(
+    product: &str, destination: &Path, version: Option<&str>, tool: Option<&str>,
+    delivery: &super::store_delivery::Delivery, account: &mut impl Account,
+    scope: StoreScope<'_>, control: &Cancellation, progress: &mut Progress,
+) -> super::store_delivery::Result<()> {
+    validate_scope(scope)?;
+    let update = scope.update.map(|expected| super::uwp_package::update::Update::begin(destination, product, expected))
+        .transpose().map_err(|e| { eprintln!("Store update: {e}"); "update-installation-invalid" })?;
+    if update.as_ref().is_some_and(|update| scope.selected_sku.is_some_and(|sku| sku != update.sku())) { return Err("product-sku-mismatch"); }
+    let target = update.as_ref().map_or(destination, |update| update.target());
+    let scope = StoreScope { selected_sku: update.as_ref().map(|update| update.sku()).or(scope.selected_sku), ..scope };
+    acquire_controlled(product, target, version, tool, delivery, account, scope, control, progress).await?;
+    if let Some(update) = update {
+        control.check()?;
+        update.commit(control).map_err(|e| { eprintln!("Store update: {e}"); "update-publication-failed" })?;
+    }
+    Ok(())
+}
+
 async fn acquire_controlled(
     product: &str, destination: &Path, version: Option<&str>, tool: Option<&str>,
     delivery: &super::store_delivery::Delivery, account: &mut impl Account,
@@ -277,17 +318,40 @@ async fn acquire(
         .prefix(".xodus-store-")
         .tempdir_in(parent)
         .map_err(|_| "destination-unavailable")?;
-    let binding = tokio::time::timeout(
+    let bindings = tokio::time::timeout(
         std::time::Duration::from_secs(180),
-        delivery.discover_in_market(product, version, scope.market, scope.content_id, scope.accept_appx),
+        async {
+            if scope.archive.is_some() { delivery.discover_encrypted(product, version, scope.market, scope.content_id, scope.selected_sku).await }
+            else if scope.accept_appx { delivery.discover_packages(product, version, scope.market, scope.content_id, scope.selected_sku, false).await }
+            else { delivery.discover_in_market(product, version, scope.market, scope.content_id, scope.accept_appx).await.map(|b| vec![b]) }
+        },
     )
     .await
     .map_err(|_| "metadata-timeout")??;
+    let single = bindings.len() == 1;
+    let mut authorized = Vec::new();
+    for binding in bindings {
+        control.check()?;
+        if binding.encrypted { account.begin_encrypted()?; }
+        let result = account.authorize(product, &binding.provenance.sku).await;
+        account.validate()?;
+        match result {
+            Ok(()) => authorized.push(binding),
+            Err("eligibility-missing" | "eligibility-expired" | "eligibility-unsupported") if !single => (),
+            Err(error) => return Err(error),
+        }
+    }
+    // Choose a stable, authorized SKU when several retail rights lead to the
+    // exact same verified package. Different packages still require selection.
+    authorized.sort_by(|a, b| b.provenance.sku.cmp(&a.provenance.sku));
+    let binding = authorized.pop().ok_or("eligibility-missing")?;
+    if authorized.iter().any(|other| !binding.same_package(other)) {
+        return Err("eligibility-ambiguous");
+    }
     if scope.content_id.is_some_and(|id| id != binding.provenance.content_id) {
         return Err("selected-content-mismatch");
     }
     control.check()?;
-    account.authorize(product, &binding.provenance.sku).await?;
     let available = fs2::available_space(parent).map_err(|_| "disk-space-unavailable")?;
     if available
         < binding
@@ -299,22 +363,25 @@ async fn acquire(
         return Err("insufficient disk space");
     }
     let archive = work.path().join("input.package");
-    progress.begin_package("game", binding.provenance.size);
-    delivery.download_progress(&binding, &archive, progress, control).await?;
-    progress.phase("downloading");
+    if let Some(source) = scope.archive {
+        progress.phase("finalizing");
+        super::encrypted_install::snapshot(Path::new(source), &archive, &binding, control)?;
+    } else {
+        progress.begin_package("game", binding.provenance.size);
+        delivery.download_progress(&binding, &archive, progress, control).await?;
+        progress.phase("downloading");
+    }
     progress.phase("finalizing");
     account.validate()?;
-    let mut prepared = super::uwp_package::prepare_staged_format(
-        &archive,
-        destination,
-        false,
-        tool,
-        &[],
-        false,
-        Some(&binding),
-        control,
-        scope.accept_appx,
-    )
+    let finalization = progress.finalization(control);
+    let mut prepared = if binding.encrypted {
+        let keys = account.content_keys(&binding).await?;
+        account.validate()?;
+        super::uwp_package::prepare_encrypted(tempfile::TempPath::try_from_path(&archive).map_err(|_| "snapshot-unavailable")?, destination, &binding, &keys, &finalization)
+    } else { super::uwp_package::prepare_owned_store(
+        tempfile::TempPath::try_from_path(&archive).map_err(|_| "snapshot-unavailable")?,
+        destination, tool, &binding, &finalization, scope.accept_appx,
+    ) }
     .map_err(|e| {
         // Package diagnostics contain fixed parser/path information only.
         // Delivery URLs and account material never reach this module.
@@ -354,7 +421,7 @@ async fn acquire(
             }
         }
         let rank = |b: &super::store_delivery::Binding| -> super::store_delivery::Result<([u16; 4], bool)> {
-            Ok((super::store_delivery::version(&b.version)?, b.provenance.package_full_name.split('_').nth(2) == Some("x64")))
+            Ok((super::store_delivery::version(&b.version)?, b.provenance.package_full_name.split('_').nth(2) != Some("neutral")))
         };
         let best = compatible
             .iter()
@@ -388,7 +455,7 @@ async fn acquire(
         progress.phase("finalizing");
         account.validate()?;
         prepared
-            .add_framework(&archive, &framework, requirement, tool)
+            .add_framework(&archive, &framework, requirement, tool, &progress.finalization(control))
             .map_err(|e| {
                 eprintln!("Store frameworks: {e}");
                 "framework-verification-failed"
