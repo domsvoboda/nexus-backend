@@ -22,3 +22,5 @@ pub mod proto {
         include!(concat!(env!("OUT_DIR"), "/xodus.rs"));
     }
 }
+
+pub mod store_license;

@@ -20,6 +20,8 @@ pub struct Choice {
     pub format: String,
     pub kind: String,
     pub supported: bool,
+    bundle_eligible: bool,
+    appx_eligible: bool,
     pub parent_product_id: Option<String>,
     pub main_package_family_name: Option<String>,
     pub download_bytes: Option<u64>,
@@ -68,6 +70,17 @@ fn package_family(value: &str) -> bool {
         && publisher.bytes().all(|c| c.is_ascii_alphanumeric())
 }
 
+// Discovery is conservative; verified manifests and archives remain authoritative.
+pub(crate) fn appx_eligible(product: &Value, sku: &Value, package: &Value) -> bool {
+    cfg!(target_arch = "x86_64") && product["ProductType"] == "Game"
+        && package["PackageFormat"].as_str().is_some_and(|s| s.eq_ignore_ascii_case("APPX"))
+        && list(package, "PlatformDependencies").iter().any(|p| p["PlatformName"] == "Windows.Desktop")
+        && list(package, "Architectures").iter().any(|a| matches!(a.as_str(), Some("x64" | "neutral")))
+        && sku["Properties"]["IsTrial"].as_bool() != Some(true)
+        && sku["Properties"]["IsPreOrder"].as_bool() != Some(true)
+        && !["IsEncrypted", "IsFramework", "IsResourcePackage"].iter().any(|key| package[*key].as_bool() == Some(true))
+}
+
 // Only explicit bundle membership describes downloadable children. Licensing
 // keys name offers that grant this product, not products contained in it.
 fn inspect(product: &Value, id: &str) -> Result<(Vec<Choice>, Vec<String>), String> {
@@ -99,15 +112,18 @@ fn inspect(product: &Value, id: &str) -> Result<(Vec<Choice>, Vec<String>), Stri
                 && properties["IsPreOrder"].as_bool() != Some(true);
             let platform = if desktop { "Windows.Desktop".to_string() } else { platforms.join(", ") };
             let key = (content_id.clone(), platform.clone(), format.clone());
+            let bundle_eligible = cfg!(target_arch = "x86_64") && desktop && format == "APPXBUNDLE" && kind == "Game"
+                && list(package, "Architectures").iter().any(|a| a.as_str() == Some("x64"))
+                && properties["IsTrial"].as_bool() != Some(true) && properties["IsPreOrder"].as_bool() != Some(true);
             let choice = Choice {
-                product_id: id.to_string(), content_id, title: title.clone(), platform, format, kind: kind.clone(), supported,
+                product_id: id.to_string(), content_id, title: title.clone(), platform, format, kind: kind.clone(), supported, bundle_eligible, appx_eligible: appx_eligible(product, &availability["Sku"], package),
                 parent_product_id: parent_product_id.clone(), main_package_family_name,
                 download_bytes: size(package,"MaxDownloadSizeInBytes"),
                 install_bytes: size(package,"MaxInstallSizeInBytes"),
             };
             // The same package can appear in preorder, retail and trial SKUs.
             // Preserve an eligible retail SKU regardless of catalog ordering.
-            if let Some(old) = choices.get_mut(&key).filter(|old| old.supported) {
+            if let Some(old) = choices.get_mut(&key).filter(|old| old.supported || old.bundle_eligible || old.appx_eligible) {
                 if choice.supported { old.merge_estimates(&choice); }
             } else { choices.insert(key, choice); }
         }
@@ -134,7 +150,7 @@ pub fn from_products(root: &str, products: &BTreeMap<String, Value>) -> Result<P
         let (direct, children) = inspect(product, id)?;
         for choice in direct {
             let key = choice.content_id.clone();
-            if let Some(old) = choices.get_mut(&key).filter(|old| old.supported) {
+            if let Some(old) = choices.get_mut(&key).filter(|old| old.supported || old.bundle_eligible || old.appx_eligible) {
                 if choice.supported { old.merge_estimates(&choice); }
             } else { choices.insert(key, choice); }
         }
@@ -149,6 +165,14 @@ pub fn from_products(root: &str, products: &BTreeMap<String, Value>) -> Result<P
 }
 
 impl Plan {
+    pub fn with_bundle_selection(mut self) -> Self {
+        for choice in &mut self.choices { choice.supported |= choice.bundle_eligible; }
+        self
+    }
+    pub fn with_package_selection(mut self) -> Self {
+        for choice in &mut self.choices { choice.supported |= choice.bundle_eligible || choice.appx_eligible; }
+        self
+    }
     pub fn without_durable_selection(mut self) -> Self {
         for choice in &mut self.choices { if choice.kind == "Durable" { choice.supported = false; } }
         self
@@ -171,6 +195,7 @@ impl Plan {
             "status":if self.automatic().is_some() {"ready"} else if self.choices.iter().any(|c| c.supported) {"choice"} else {"unavailable"},
             "choices":self.choices.iter().map(|c| json!({"productId":c.product_id,"contentId":c.content_id,"title":c.title,
                 "platform":c.platform,"packageFormat":c.format,"kind":c.kind,"supported":c.supported,
+                "installProtocol":if c.bundle_eligible { Some("store-bundle-install-v1") } else if c.appx_eligible { Some("store-package-install-v1") } else { None },
                 "parentProductId":c.parent_product_id,"mainPackageFamilyName":c.main_package_family_name,
                 "downloadBytes":c.download_bytes,"installBytes":c.install_bytes})).collect::<Vec<_>>()})
     }
@@ -420,4 +445,54 @@ mod tests {
         assert!(plan.select(None).is_err());
         assert!(plan.select(Some(CID)).is_err());
     }
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn bundle_selection_is_opt_in_and_requires_explicit_x64_retail_game_metadata() {
+        let mut product = package(ROOT, "Windows.Desktop", "APPXBUNDLE");
+        product["DisplaySkuAvailabilities"][0]["Sku"]["Properties"]["Packages"][0]["Architectures"] = json!(["x64"]);
+        let products = |value| BTreeMap::from([(ROOT.into(), value)]);
+        let legacy = from_products(ROOT, &products(product.clone())).unwrap();
+        assert!(legacy.select(None).is_err());
+        let enabled = legacy.with_bundle_selection();
+        assert_eq!(enabled.select(None).unwrap(), CID);
+        assert_eq!(enabled.json(ROOT, "ES")["choices"][0]["installProtocol"], "store-bundle-install-v1");
+        for field in ["architecture", "trial", "preorder", "kind"] {
+            let mut invalid = product.clone();
+            match field {
+                "architecture" => invalid["DisplaySkuAvailabilities"][0]["Sku"]["Properties"]["Packages"][0]["Architectures"] = json!(["arm64"]),
+                "trial" => invalid["DisplaySkuAvailabilities"][0]["Sku"]["Properties"]["IsTrial"] = json!(true),
+                "preorder" => invalid["DisplaySkuAvailabilities"][0]["Sku"]["Properties"]["IsPreOrder"] = json!(true),
+                _ => invalid["ProductType"] = json!("GameAddOn"),
+            }
+            assert!(from_products(ROOT, &products(invalid)).unwrap().with_bundle_selection().select(None).is_err());
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn appx_selection_requires_package_opt_in_and_eligible_application_metadata() {
+        let mut product = package(ROOT, "Windows.Desktop", "APPX");
+        product["DisplaySkuAvailabilities"][0]["Sku"]["Properties"]["Packages"][0]["Architectures"] = json!(["neutral"]);
+        let plan = |p| from_products(ROOT, &BTreeMap::from([(ROOT.into(), p)])).unwrap();
+        assert!(plan(product.clone()).select(None).is_err());
+        assert!(plan(product.clone()).with_bundle_selection().select(None).is_err());
+        let selected = plan(product.clone()).with_package_selection();
+        assert_eq!(selected.select(Some(CID)).unwrap(), CID);
+        assert_eq!(selected.json(ROOT, "ES")["choices"][0]["installProtocol"], "store-package-install-v1");
+        for mode in 0..7 {
+            let mut invalid = product.clone();
+            let package = &mut invalid["DisplaySkuAvailabilities"][0]["Sku"]["Properties"]["Packages"][0];
+            match mode {
+                0 => package["Architectures"] = json!(["arm64"]),
+                1 => package["IsEncrypted"] = json!(true),
+                2 => package["IsFramework"] = json!(true),
+                3 => package["IsResourcePackage"] = json!(true),
+                4 => package["PlatformDependencies"] = json!([{"PlatformName":"Xbox.One"}]),
+                5 => invalid["ProductType"] = json!("GameAddOn"),
+                _ => invalid["DisplaySkuAvailabilities"][0]["Sku"]["Properties"]["IsTrial"] = json!(true),
+            }
+            assert!(plan(invalid).with_package_selection().select(None).is_err(), "mode {mode}");
+        }
+    }
+
 }
