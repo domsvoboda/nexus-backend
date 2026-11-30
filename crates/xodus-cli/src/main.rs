@@ -9,6 +9,8 @@ use xodus::tokens::TokenManager;
 mod commands;
 #[cfg(target_os = "linux")]
 mod dlc_view_launch;
+#[cfg(target_os = "linux")]
+mod local_bundle;
 mod license;
 mod license_cache;
 mod installation_state;
@@ -31,6 +33,9 @@ const STREAMING_HELP: &str = "Nexus capabilities: update-recovery-v1";
 
 #[derive(Subcommand)]
 enum SubCommand {
+    #[cfg(target_os = "linux")]
+    #[command(about = "Install a local APPXBUNDLE") ]
+    InstallBundle { path: String, destination: String, #[arg(long)] allow_unsigned: bool, #[arg(long, conflicts_with = "allow_unsigned")] package_tool: Option<String>, #[arg(long)] framework: Vec<String>, #[arg(long)] embedded_resources_only: bool },
     #[cfg(all(target_os = "linux", feature = "linux-keyring"))]
     #[command(about = "Gracefully stop only a Nexus-owned session keyring without accessing credentials")]
     KeyringSessionStop {
@@ -403,6 +408,20 @@ async fn run_main() -> ExitCode {
         eprintln!("{error}");
         return ExitCode::FAILURE;
     }
+    #[cfg(target_os = "linux")]
+    if let Some(SubCommand::InstallBundle { path, destination, allow_unsigned, package_tool, framework, embedded_resources_only }) = &args.command {
+        return local_bundle::install(path, destination, *allow_unsigned, package_tool.as_deref(), framework, *embedded_resources_only);
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(SubCommand::Run { source, wine, exe, materialize_exe, materialize_chain, market, license_cache, offline }) = &args.command {
+        if local_bundle::is_bundle(source) {
+            if exe.is_some() || *materialize_exe || *materialize_chain || market.is_some() || license_cache.is_some() || *offline {
+                eprintln!("Bundle launch does not accept MSIXVC options");
+                return ExitCode::FAILURE;
+            }
+            return local_bundle::launch(source, wine);
+        }
+    }
 
     // Explicit provider selection happens BEFORE any global keychain init, so a
     // portable selection never touches the system wallet, and a rejected
@@ -594,6 +613,8 @@ async fn run_main() -> ExitCode {
         SubCommand::ResolvePackage { .. } | SubCommand::InspectMsixvc2 { .. } => unreachable!(),
         #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
         SubCommand::StageMsixvc2(_) => unreachable!(),
+        #[cfg(target_os = "linux")]
+        SubCommand::InstallBundle { .. } => unreachable!(),
         SubCommand::Download {
             product,
             market,
