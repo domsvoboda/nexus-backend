@@ -3,6 +3,7 @@
     "-p",
     "xodus-cli"
   ],
+  ["-p", "xodus", "licensing::splicense"],
   [
     "-p",
     "xodus-cli",

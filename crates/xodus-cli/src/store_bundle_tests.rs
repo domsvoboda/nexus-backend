@@ -135,6 +135,10 @@ impl Fixture {
                     "/SyncUpdates" => s.sync.as_bytes().to_vec(),
                     "/GetExtendedUpdateInfo2" => s.locations.as_bytes().to_vec(),
                     _ if path.starts_with("/payload") => {
+                        assert!(!header.lines().any(|line| {
+                            let lower = line.to_ascii_lowercase();
+                            lower.starts_with("authorization:") || lower.starts_with("cookie:")
+                        }), "account headers must never reach package delivery");
                         s.payload_requests += 1;
                         status = if s.transient > 0 {
                             s.transient -= 1;
@@ -297,7 +301,7 @@ async fn store_command_installs_and_runs_verified_neutral_outer_bundle() {
         result: None,
     };
     assert_eq!(
-        crate::dispatch_bundle_command(&args.command, &mut installer).await,
+        crate::dispatch_bundle_command(args.command.as_ref().unwrap(), &mut installer).await,
         Some(ExitCode::SUCCESS)
     );
     assert_eq!(installer.account.calls, 2);
@@ -313,7 +317,7 @@ async fn store_command_installs_and_runs_verified_neutral_outer_bundle() {
     let runner = f.dir.path().join("runner");
     fs::write(
         &runner,
-        "#!/bin/sh\nprintf '%s\\n%s\\n' \"${WINEPREFIX-}\" \"${WINEPATH-}\" > ../observed-env\ncase \"$1\" in */app/bin/Test.exe) exit 0;; *) exit 1;; esac\n",
+        "#!/bin/sh\nprintf '%s\\n%s\\n' \"${WINEPREFIX-}\" \"${WINEPATH-}\" > ../observed-env\ntest \"$WINE_APPX_LAUNCH_MODE\" = normal || exit 2\ntest \"$NEXUS_UWP_STORE_PRODUCT_ID\" = 9AAAAAAAAAAA || exit 4\ncase \"$WINE_APPX_LAUNCH_PACKAGE\" in Test.App_1.0.0.0_x64__*) ;; *) exit 3;; esac\ncase \"$1\" in */app/bin/Test.exe) exit 0;; *) exit 1;; esac\n",
     )
     .unwrap();
     fs::set_permissions(&runner, fs::Permissions::from_mode(0o755)).unwrap();
@@ -325,7 +329,7 @@ async fn store_command_installs_and_runs_verified_neutral_outer_bundle() {
     ])
     .unwrap();
     assert_eq!(
-        crate::dispatch_bundle_command(&run.command, &mut installer).await,
+        crate::dispatch_bundle_command(run.command.as_ref().unwrap(), &mut installer).await,
         Some(ExitCode::SUCCESS)
     );
     assert_eq!(
@@ -392,7 +396,7 @@ async fn execute(
         account,
         result: None,
     };
-    let code = crate::dispatch_bundle_command(&args.command, &mut installer).await;
+    let code = crate::dispatch_bundle_command(args.command.as_ref().unwrap(), &mut installer).await;
     let result = installer.result.unwrap();
     assert_eq!(
         code,
@@ -797,13 +801,13 @@ async fn store_command_competing_writers_publish_once_and_preserve_unrelated_fil
     assert_eq!(fs::read_dir(f.dir.path()).unwrap().count(), 3);
 }
 
-struct ControlledInstaller<'a> {
+struct ControlledInstaller<'a, A: Account> {
     delivery: &'a Delivery,
-    account: &'a mut SyntheticAccount,
+    account: &'a mut A,
     result: Option<crate::store_delivery::Result<()>>,
 }
 #[async_trait::async_trait(?Send)]
-impl Installer for ControlledInstaller<'_> {
+impl<A: Account> Installer for ControlledInstaller<'_, A> {
     async fn install(
         &mut self,
         product: &str,
@@ -947,7 +951,7 @@ Path('../observed-env').write_text(os.environ.get('WINEPREFIX', '') + '\n' + os.
             result: None,
         };
         assert_eq!(
-            crate::dispatch_bundle_command(&args.command, &mut installer).await,
+            crate::dispatch_bundle_command(args.command.as_ref().unwrap(), &mut installer).await,
             Some(ExitCode::SUCCESS)
         );
         let observed = fs::read_to_string(f.dest().join("observed-env")).unwrap();
@@ -972,7 +976,7 @@ Path('../observed-env').write_text(os.environ.get('WINEPREFIX', '') + '\n' + os.
         );
         fs::write(f.dest().join("frameworks/1/Framework.dll"), "damaged").unwrap();
         assert_eq!(
-            crate::dispatch_bundle_command(&args.command, &mut installer).await,
+            crate::dispatch_bundle_command(args.command.as_ref().unwrap(), &mut installer).await,
             Some(ExitCode::FAILURE)
         );
     }
@@ -1904,8 +1908,6 @@ async fn store_command_rejects_unsupported_resource_indexes_before_readiness() {
         include_bytes!("../tests/fixtures/resources/schema-reference.pri"),
         include_bytes!("../tests/fixtures/resources/file-value.pri"),
         include_bytes!("../tests/fixtures/resources/referenced-empty-decision.pri"),
-        include_bytes!("../tests/fixtures/resources/app-file.pri"),
-        include_bytes!("../tests/fixtures/resources/app-binary.pri"),
     ] {
         let f = Fixture::new();
         f.resources_for_application(&resource_manifest(), RESOURCE, MANIFEST, index);
@@ -1974,7 +1976,7 @@ async fn store_command_rejects_a_changed_selected_package_before_authorization()
             "--selected-content-id", "ffffffff-ffff-4fff-8fff-ffffffffffff"]).unwrap();
         let mut selected = account();
         let mut installer = ControlledInstaller { delivery: &f.delivery, account: &mut selected, result: None };
-        assert_eq!(crate::dispatch_bundle_command(&args.command, &mut installer).await, Some(ExitCode::FAILURE));
+        assert_eq!(crate::dispatch_bundle_command(args.command.as_ref().unwrap(), &mut installer).await, Some(ExitCode::FAILURE));
         assert_eq!(installer.result, Some(Err("selected-content-mismatch")));
         assert!(!f.dest().exists());
     }
@@ -2008,7 +2010,7 @@ async fn store_command_honors_selected_content_instead_of_automatically_choosing
             f.dest().to_str().unwrap(), "--package-tool", &f.tool(), "--selected-content-id", &selected_id]).unwrap();
         let mut selected = account();
         let mut installer = ControlledInstaller { delivery: &f.delivery, account: &mut selected, result: None };
-        assert_eq!(crate::dispatch_bundle_command(&args.command, &mut installer).await, Some(ExitCode::SUCCESS));
+        assert_eq!(crate::dispatch_bundle_command(args.command.as_ref().unwrap(), &mut installer).await, Some(ExitCode::SUCCESS));
         assert!(installer.result.unwrap().is_ok());
     }
 }
@@ -2030,7 +2032,7 @@ async fn store_cancellation_stops_verifier_children_preserves_user_files_and_all
         panic!("verifier did not start");
     });
     let result = acquire_controlled("9AAAAAAAAAAA", &f.dest(), None, Some(&f.tool()), &f.delivery,
-        &mut account(), StoreScope { accept_appx: true, market: "US", content_id: None, progress_json: false, progress_version: 1, control_stdin: false },
+        &mut account(), StoreScope { update: None, selected_sku: None, archive: None, accept_appx: true, market: "US", content_id: None, progress_json: false, progress_version: 1, control_stdin: false },
         &control, &mut Progress::new(false)).await;
     worker.join().unwrap();
     assert!(result.is_err(), "cancelled verification cannot publish readiness");
@@ -2072,7 +2074,7 @@ async fn store_progress_measures_all_required_package_bytes_without_guessing_dep
         let output = Arc::new(Mutex::new(Vec::new()));
         let mut progress = Progress::with_output(Some(Box::new(ProgressCapture(output.clone()))));
         acquire_controlled("9AAAAAAAAAAA", &f.dest(), None, Some(&f.tool()), &f.delivery,
-            &mut account(), StoreScope { accept_appx: true, market: "US", content_id: None, progress_json: true, progress_version: 1, control_stdin: false },
+            &mut account(), StoreScope { update: None, selected_sku: None, archive: None, accept_appx: true, market: "US", content_id: None, progress_json: true, progress_version: 1, control_stdin: false },
             &Cancellation::default(), &mut progress).await.unwrap();
         let text = String::from_utf8(output.lock().unwrap().clone()).unwrap();
         let records: Vec<Value> = text.lines().map(|line| serde_json::from_str(line.strip_prefix("NEXUS_BUNDLE_PROGRESS ").unwrap()).unwrap()).collect();
@@ -2098,7 +2100,7 @@ async fn store_cancellation_during_final_authorization_removes_staging_and_retri
         selected.pending_on_final = true;
         selected.cancel_on_final = Some(control.clone());
         let result = acquire_controlled("9AAAAAAAAAAA", &f.dest(), None, Some(&f.tool()), &f.delivery,
-            &mut selected, StoreScope { accept_appx: true, market: "US", content_id: None, progress_json: false, progress_version: 1, control_stdin: false },
+            &mut selected, StoreScope { update: None, selected_sku: None, archive: None, accept_appx: true, market: "US", content_id: None, progress_json: false, progress_version: 1, control_stdin: false },
             &control, &mut Progress::new(false)).await;
         assert_eq!(result, Err("installation-interrupted"));
         assert_eq!(selected.calls, 2);
@@ -2119,7 +2121,7 @@ async fn store_package_progress_reports_main_and_framework_sizes_without_claimin
         let output = Arc::new(Mutex::new(Vec::new()));
         let mut progress = Progress::with_output(Some(Box::new(ProgressCapture(output.clone())))).with_version(2);
         acquire_controlled("9AAAAAAAAAAA", &f.dest(), None, Some(&f.tool()), &f.delivery,
-            &mut account(), StoreScope { accept_appx: true, market: "US", content_id: None, progress_json: true, progress_version: 1, control_stdin: false },
+            &mut account(), StoreScope { update: None, selected_sku: None, archive: None, accept_appx: true, market: "US", content_id: None, progress_json: true, progress_version: 1, control_stdin: false },
             &Cancellation::default(), &mut progress).await.unwrap();
         let text = String::from_utf8(output.lock().unwrap().clone()).unwrap();
         let records: Vec<Value> = text.lines().map(|line| serde_json::from_str(line.strip_prefix("NEXUS_BUNDLE_PROGRESS ").unwrap()).unwrap()).collect();
@@ -2128,6 +2130,7 @@ async fn store_package_progress_reports_main_and_framework_sizes_without_claimin
                 && record["package"]["completedBytes"] == record["package"]["totalBytes"] && record["package"]["totalBytes"].as_u64().unwrap() > 0));
         }
         assert!(records.iter().all(|record| record["schema"] == 2 && record["totalBytes"].is_null()));
+        assert!(records.iter().any(|r| r["finalization"]["stage"] == "extracting" && r["finalization"]["totalBytes"].as_u64().is_some_and(|n| n > 0) && r["finalization"]["completedBytes"] == r["finalization"]["totalBytes"]), "finalization must expose measured extraction progress");
         assert!(records.iter().filter(|record| record["phase"] == "finalizing").all(|record| record["package"].is_null() && record["canPause"] == false));
     }
 }
@@ -2170,7 +2173,7 @@ async fn store_live_controls_pause_transfer_then_resume_cancel_or_stop_on_owner_
             let mut selected = account();
             let dest = f.dest(); let tool = f.tool();
             let install = acquire_controlled("9AAAAAAAAAAA", &dest, None, Some(&tool), &f.delivery,
-                &mut selected, StoreScope { accept_appx: true, market: "US", content_id: None, progress_json: true, progress_version: 1, control_stdin: false }, &control, &mut progress);
+                &mut selected, StoreScope { update: None, selected_sku: None, archive: None, accept_appx: true, market: "US", content_id: None, progress_json: true, progress_version: 1, control_stdin: false }, &control, &mut progress);
             let commands = async {
                 wait_progress(&output, |r| r["phase"] == "downloading" && r["package"]["completedBytes"].as_u64().unwrap_or(0) > 0).await;
                 writer.as_mut().unwrap().write_all(b"{\"schema\":1,\"command\":\"pause\"}\n").unwrap();
@@ -2203,7 +2206,7 @@ async fn store_package_progress_survives_transport_reconnect_and_validates_resum
             let output = Arc::new(Mutex::new(Vec::new()));
             let mut progress = Progress::with_output(Some(Box::new(ProgressCapture(output.clone())))).with_version(2);
             let result = acquire_controlled("9AAAAAAAAAAA", &f.dest(), None, Some(&f.tool()), &f.delivery,
-                &mut account(), StoreScope { accept_appx: true, market: "US", content_id: None, progress_json: true, progress_version: 2, control_stdin: false },
+                &mut account(), StoreScope { update: None, selected_sku: None, archive: None, accept_appx: true, market: "US", content_id: None, progress_json: true, progress_version: 2, control_stdin: false },
                 &Cancellation::default(), &mut progress).await;
             assert_eq!(f.state.lock().unwrap().ranges, [full / 2]);
             if bad_range { assert_eq!(result, Err("delivery-range-mismatch")); assert!(!f.dest().exists()); }
@@ -2241,7 +2244,7 @@ async fn store_control_owner_eof_stops_verifier_work_and_final_authorization() {
                 }))
             } else { selected.pending_on_final = true; selected.disconnect_on_final = Some(writer); None };
             let result = tokio::time::timeout(std::time::Duration::from_secs(2), acquire_controlled("9AAAAAAAAAAA", &f.dest(), None, Some(&f.tool()), &f.delivery,
-                &mut selected, StoreScope { accept_appx: true, market: "US", content_id: None, progress_json: true, progress_version: 2, control_stdin: true },
+                &mut selected, StoreScope { update: None, selected_sku: None, archive: None, accept_appx: true, market: "US", content_id: None, progress_json: true, progress_version: 2, control_stdin: true },
                 &control, &mut progress)).await;
             if let Some(worker) = worker { worker.join().unwrap(); }
             assert_eq!(result, Ok(Err("installation-interrupted")), "stage {stage}");
@@ -2265,7 +2268,10 @@ async fn store_launch_preparation_binds_verified_session_identity_without_accoun
         assert_eq!(prepared["schema"], 1);
         assert_eq!(prepared["protocol"], "store-bundle-launch-v1");
         assert_eq!(prepared["installation"], crate::uwp_package::inspect(f.dest().to_str().unwrap()).unwrap());
-        assert_eq!(prepared["sessionContexts"], json!([{"package":"Test.App_8wekyb3d8bbwe","title":4660,"credential_mode":"user-only"}]));
+        assert_eq!(prepared["sessionContexts"], json!([
+            {"package":"Test.App_8wekyb3d8bbwe","title":4660,"client":"S-1-15-2-2059152811-1260073765-2115919958-3398636637-792671514-864992621-4216190390","credential_mode":"app-scoped"},
+            {"package":"Test.App_8wekyb3d8bbwe","title":4660,"credential_mode":"user-only"},
+        ]));
         assert_eq!(crate::uwp_package::launch_store(f.dest().to_str().unwrap(), "/bin/true", prepared["installation"]["installationId"].as_str().unwrap()), ExitCode::SUCCESS);
         assert_eq!(crate::uwp_package::launch_store(f.dest().to_str().unwrap(), "/must-not-execute", &"0".repeat(64)), ExitCode::FAILURE);
         fs::write(f.dest().join("app/bin/xboxservices.config"), b"changed").unwrap();
@@ -2285,6 +2291,8 @@ async fn store_launch_preparation_does_not_invent_an_xbox_identity() {
 async fn store_launch_preparation_matches_packaged_client_policy_and_title_formats() {
     for appx in [false, true] {
         for (root, sibling, expected, fails) in [
+            ("\u{feff}{\r\n\"TitleId\":1652981346,\r\n\"PrimaryServiceConfigId\":\"00000000-0000-0000-0000-000062867e62\"\r\n}\r\n", None, json!({"package":"Test.App_8wekyb3d8bbwe","title":1652981346,"credential_mode":"user-only"}), false),
+            ("\u{feff}invalid", None, json!(null), true),
             (r#"{"TitleId":"1ABC","ClientId":"000000001234ABcd"}"#, None, json!({"package":"Test.App_8wekyb3d8bbwe","title":6844,"client":"000000001234ABcd","credential_mode":"app-scoped"}), false),
             (r#"{"TitleId":4660}"#, Some(r#"{"TitleId":"0x1234","ClientId":"000000001234ABcd"}"#), json!({"package":"Test.App_8wekyb3d8bbwe","title":4660,"client":"000000001234ABcd","credential_mode":"app-scoped"}), false),
             (r#"{"TitleId":4660,"ClientId":"000000001234ABcd"}"#, Some(r#"{"TitleId":4660,"ClientId":"000000001234ABce"}"#), json!(null), true),
@@ -2298,7 +2306,15 @@ async fn store_launch_preparation_matches_packaged_client_policy_and_title_forma
             let inner=zip(&entries);f.replace_bytes(zip(&[("AppxMetadata/AppxBundleManifest.xml",BUNDLE.as_bytes()),("app.appx",&inner)]));
             execute(&f,&mut account(),None).await.unwrap();
             let prepared=crate::uwp_package::prepare_launch(f.dest().to_str().unwrap());
-            if fails {assert!(prepared.is_err());} else {assert_eq!(prepared.unwrap()["sessionContexts"],json!([expected]));}
+            if fails {assert!(prepared.is_err());} else {
+                let expected = if expected["credential_mode"] == "user-only" {
+                    json!([
+                        {"package":"Test.App_8wekyb3d8bbwe","title":expected["title"],"client":"S-1-15-2-2059152811-1260073765-2115919958-3398636637-792671514-864992621-4216190390","credential_mode":"app-scoped"},
+                        expected,
+                    ])
+                } else { json!([expected]) };
+                assert_eq!(prepared.unwrap()["sessionContexts"], expected);
+            }
         }
     }
 }
@@ -2352,7 +2368,7 @@ async fn package_command_preserves_store_authorization_and_identity_bound_execut
             result: None,
         };
         assert_eq!(
-            crate::dispatch_bundle_command(&args.command, &mut installer).await,
+            crate::dispatch_bundle_command(args.command.as_ref().unwrap(), &mut installer).await,
             Some(ExitCode::SUCCESS)
         );
         assert_eq!(installer.account.calls, 2);
@@ -2379,7 +2395,7 @@ async fn package_command_preserves_store_authorization_and_identity_bound_execut
                 let args = crate::CliArgs::try_parse_from(["xodus-cli", command, source, "--json"])
                     .unwrap();
                 assert_eq!(
-                    crate::dispatch_bundle_command(&args.command, &mut installer).await,
+                    crate::dispatch_bundle_command(args.command.as_ref().unwrap(), &mut installer).await,
                     Some(ExitCode::SUCCESS)
                 );
             }
@@ -2400,7 +2416,7 @@ async fn package_command_preserves_store_authorization_and_identity_bound_execut
             ])
             .unwrap();
             assert_eq!(
-                crate::dispatch_bundle_command(&args.command, &mut installer).await,
+                crate::dispatch_bundle_command(args.command.as_ref().unwrap(), &mut installer).await,
                 Some(ExitCode::from(19))
             );
             assert_eq!(
@@ -2418,7 +2434,7 @@ async fn package_command_preserves_store_authorization_and_identity_bound_execut
             ])
             .unwrap();
             assert_eq!(
-                crate::dispatch_bundle_command(&args.command, &mut installer).await,
+                crate::dispatch_bundle_command(args.command.as_ref().unwrap(), &mut installer).await,
                 Some(ExitCode::FAILURE)
             );
             assert!(!destination.join("package-observed").exists());
@@ -2429,7 +2445,7 @@ async fn package_command_preserves_store_authorization_and_identity_bound_execut
             crate::CliArgs::try_parse_from(["xodus-cli", "inspect-package", source, "--json"])
                 .unwrap();
         assert_eq!(
-            crate::dispatch_bundle_command(&args.command, &mut installer).await,
+            crate::dispatch_bundle_command(args.command.as_ref().unwrap(), &mut installer).await,
             Some(ExitCode::FAILURE)
         );
     }
@@ -2453,7 +2469,7 @@ async fn package_command_preserves_store_authorization_and_identity_bound_execut
         result: None,
     };
     assert_eq!(
-        crate::dispatch_bundle_command(&args.command, &mut installer).await,
+        crate::dispatch_bundle_command(args.command.as_ref().unwrap(), &mut installer).await,
         Some(ExitCode::FAILURE)
     );
     clean(&f);
@@ -2498,7 +2514,7 @@ async fn store_commands_install_and_launch_case_resolved_x86_vfs_in_x64_bundle()
             result: None,
         };
         assert_eq!(
-            crate::dispatch_bundle_command(&args.command, &mut installer).await,
+            crate::dispatch_bundle_command(args.command.as_ref().unwrap(), &mut installer).await,
             Some(ExitCode::SUCCESS)
         );
         let receipt = crate::uwp_package::inspect(f.dest().to_str().unwrap()).unwrap();
@@ -2533,7 +2549,7 @@ Path('../observed').write_text('ran')
         ])
         .unwrap();
         assert_eq!(
-            crate::dispatch_bundle_command(&run.command, &mut installer).await,
+            crate::dispatch_bundle_command(run.command.as_ref().unwrap(), &mut installer).await,
             Some(ExitCode::SUCCESS)
         );
         assert_eq!(fs::read(f.dest().join("observed")).unwrap(), b"ran");
@@ -2541,7 +2557,7 @@ Path('../observed').write_text('ran')
         fs::write(f.dest().join("app/VFS/SystemX86/injected.dll"), b"unowned").unwrap();
         assert!(crate::uwp_package::inspect(f.dest().to_str().unwrap()).is_err());
         assert_eq!(
-            crate::dispatch_bundle_command(&run.command, &mut installer).await,
+            crate::dispatch_bundle_command(run.command.as_ref().unwrap(), &mut installer).await,
             Some(ExitCode::FAILURE)
         );
         assert!(!f.dest().join("observed").exists());
@@ -2595,7 +2611,7 @@ async fn store_appx_command_installs_inspects_prepares_and_runs_with_framework_c
         "--package-tool", &tool, "--selected-content-id", "10000000-0000-0000-0000-000000000001"]).unwrap();
     let mut selected = account();
     let mut installer = ControlledInstaller { delivery: &f.delivery, account: &mut selected, result: None };
-    assert_eq!(crate::dispatch_bundle_command(&args.command, &mut installer).await, Some(ExitCode::SUCCESS));
+    assert_eq!(crate::dispatch_bundle_command(args.command.as_ref().unwrap(), &mut installer).await, Some(ExitCode::SUCCESS));
     assert_eq!(installer.account.calls, 2);
     let receipt = crate::uwp_package::inspect_package(source).unwrap();
     assert_eq!(receipt["packageFormat"], "APPX");
@@ -2609,7 +2625,7 @@ async fn store_appx_command_installs_inspects_prepares_and_runs_with_framework_c
     fs::write(&runner, "#!/bin/sh\ntest -f \"$1\" || exit 1\ntest -n \"$WINEPATH\" || exit 2\nexit 19\n").unwrap();
     fs::set_permissions(&runner, fs::Permissions::from_mode(0o755)).unwrap();
     let args = crate::CliArgs::try_parse_from(["xodus-cli", "run-package", source, runner.to_str().unwrap(), "--installation-id", receipt["installationId"].as_str().unwrap()]).unwrap();
-    assert_eq!(crate::dispatch_bundle_command(&args.command, &mut installer).await, Some(ExitCode::from(19)));
+    assert_eq!(crate::dispatch_bundle_command(args.command.as_ref().unwrap(), &mut installer).await, Some(ExitCode::from(19)));
 }
 
 #[tokio::test]
@@ -2621,7 +2637,7 @@ async fn store_appx_rejects_bundle_bytes_under_standalone_catalog_identity() {
     f.replace_bytes(bundle);
     let mut selected = account();
     let result = install_with("9AAAAAAAAAAA", &f.dest(), None, Some(&f.tool()), &f.delivery,
-        &mut selected, StoreScope { accept_appx: true, market: "US", content_id: None,
+        &mut selected, StoreScope { update: None, selected_sku: None, archive: None, accept_appx: true, market: "US", content_id: None,
             progress_json: false, progress_version: 1, control_stdin: false }).await;
     assert!(result.is_err());
     clean(&f);
@@ -2716,4 +2732,152 @@ async fn store_appx_neutral_embedded_resources_and_integrity_are_preserved() {
     assert!(crate::uwp_package::inspect_package(source).is_err());
     assert!(crate::uwp_package::prepare_package_launch(source).is_err());
     assert_eq!(crate::uwp_package::launch_package(source, "/must-not-run", receipt["installationId"].as_str().unwrap()), ExitCode::FAILURE);
+}
+
+#[path = "encrypted_install_tests.rs"]
+mod encrypted_tests;
+
+#[tokio::test]
+async fn store_delivery_accepts_game_archives_larger_than_16_gib() {
+    for standalone in [false, true] {
+        let f = Fixture::new();
+        if standalone { f.standalone(); }
+        let size = 56_650_000_000u64;
+        {
+            let mut state = f.state.lock().unwrap();
+            let old = state.bytes.len();
+            state.sync = state.sync.replace(&format!("Size=\"{old}\""), &format!("Size=\"{size}\""));
+        }
+        let result = f.delivery.discover_in_market("9AAAAAAAAAAA", None, "US", None, standalone).await;
+        assert!(result.is_ok(), "large Store archive refused before download: {:?}", result.as_ref().err());
+        let binding = result.unwrap();
+        assert_eq!(binding.provenance.size, size);
+        crate::store_delivery::validate_provenance(&binding.provenance, &binding.provenance.sha256,
+            "Test.App", "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US").unwrap();
+        assert_eq!(f.state.lock().unwrap().payload_requests, 0);
+    }
+}
+
+#[tokio::test]
+async fn store_delivery_rejects_zero_and_oversize_archives_before_download() {
+    for size in [0, crate::package_limits::MAX_ARCHIVE + 1, u64::MAX] {
+        let f = Fixture::new();
+        {
+            let mut state = f.state.lock().unwrap();
+            let old = state.bytes.len();
+            state.sync = state.sync.replace(&format!("Size=\"{old}\""), &format!("Size=\"{size}\""));
+        }
+        let result = f.delivery.discover_in_market("9AAAAAAAAAAA", None, "US", None, false).await;
+        assert_eq!(result.err(), Some("delivery-size-mismatch"));
+        assert_eq!(f.state.lock().unwrap().payload_requests, 0);
+    }
+}
+
+fn offer_newer_bundle(f: &Fixture) {
+    f.replace_package(MANIFEST, &BUNDLE.replace("Version=\"2.0.0.0\"", "Version=\"3.0.0.0\""));
+    let mut state = f.state.lock().unwrap();
+    state.catalog["Product"]["DisplaySkuAvailabilities"][0]["Sku"]["Properties"]["Packages"][0]["PackageFullName"] = json!("Test.App_3.0.0.0_neutral_~_8wekyb3d8bbwe");
+    state.sync = state.sync.replace("Test.App_2.0.0.0", "Test.App_3.0.0.0");
+}
+async fn execute_update(f: &Fixture, selected: &mut SyntheticAccount, expected: &str) -> crate::store_delivery::Result<()> {
+    use clap::Parser;
+    let destination = f.dest();
+    let tool = f.tool();
+    let args = crate::CliArgs::try_parse_from(["xodus-cli", "update-store-package", "9AAAAAAAAAAA",
+        destination.to_str().unwrap(), "--installation-id", expected, "--package-tool", &tool]).unwrap();
+    let mut installer = ControlledInstaller { delivery: &f.delivery, account: selected, result: None };
+    crate::dispatch_bundle_command(args.command.as_ref().unwrap(), &mut installer).await;
+    installer.result.unwrap()
+}
+
+#[tokio::test]
+async fn package_update_checks_outer_versions_and_atomically_keeps_old_game_and_saves() {
+    let f = Fixture::new();
+    execute(&f, &mut account(), None).await.unwrap();
+    let old = crate::uwp_package::inspect_package(f.dest().to_str().unwrap()).unwrap();
+    let current = crate::uwp_package::update::check_with(f.dest().to_str().unwrap(), "US", &f.delivery, &mut account()).await.unwrap();
+    assert_eq!(current["installation"], old, "update checks must return the inspection receipt, including readiness fields");
+    assert_eq!(current["available"], false);
+    assert_eq!(current["latestVersion"], "2.0.0.0");
+    offer_newer_bundle(&f);
+    let latest = crate::uwp_package::update::check_with(f.dest().to_str().unwrap(), "US", &f.delivery, &mut account()).await.unwrap();
+    assert_eq!(latest["available"], true);
+    assert_eq!(latest["latestVersion"], "3.0.0.0");
+    fs::write(f.dest().join("my-save.dat"), b"original save").unwrap();
+    execute_update(&f, &mut account(), old["installationId"].as_str().unwrap()).await.unwrap();
+    let new = crate::uwp_package::inspect_package(f.dest().to_str().unwrap()).unwrap();
+    assert_eq!(new["previousInstallationId"], old["installationId"]);
+    assert_ne!(new["installationId"], old["installationId"]);
+    assert_eq!(new["version"], old["version"], "inner version can stay unchanged");
+    let backup = fs::read_dir(f.dir.path()).unwrap().map(|entry| entry.unwrap().path())
+        .find(|path| path.file_name().unwrap().to_string_lossy().starts_with(".xodus-update-backup-")).unwrap();
+    assert_eq!(fs::read(backup.join("previous/my-save.dat")).unwrap(), b"original save");
+    assert_eq!(crate::uwp_package::inspect_package(backup.join("previous").to_str().unwrap()).unwrap(), old);
+    assert_eq!(crate::uwp_package::launch(f.dest().to_str().unwrap(), "/bin/true"), ExitCode::SUCCESS);
+}
+
+#[tokio::test]
+async fn package_update_refuses_stale_identity_downgrade_corruption_and_failed_authorization() {
+    for mode in 0..6 {
+        let f = Fixture::new();
+        execute(&f, &mut account(), None).await.unwrap();
+        let old = crate::uwp_package::inspect_package(f.dest().to_str().unwrap()).unwrap();
+        let expected = old["installationId"].as_str().unwrap();
+        if mode != 1 { offer_newer_bundle(&f); }
+        let mut selected = account();
+        if mode == 2 { selected.deny = Some(2); }
+        if mode == 3 { f.state.lock().unwrap().bytes[100] ^= 1; }
+        if mode == 4 { selected.change_on_final = true; }
+        if mode == 5 { fs::write(f.dir.path().join("verifier"), "#!/bin/sh\nexit 1\n").unwrap(); }
+        let stale = "0".repeat(64);
+        assert!(execute_update(&f, &mut selected, if mode == 0 { &stale } else { expected }).await.is_err(), "mode {mode}");
+        assert_eq!(crate::uwp_package::inspect_package(f.dest().to_str().unwrap()).unwrap(), old, "mode {mode}");
+        assert!(!fs::read_dir(f.dir.path()).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with(".xodus-update-backup-")));
+    }
+}
+
+#[tokio::test]
+async fn package_update_cancellation_and_concurrent_update_keep_live_installation() {
+    let f = Fixture::new();
+    execute(&f, &mut account(), None).await.unwrap();
+    let old = crate::uwp_package::inspect_package(f.dest().to_str().unwrap()).unwrap();
+    let expected = old["installationId"].as_str().unwrap();
+    offer_newer_bundle(&f);
+    let update = crate::uwp_package::update::Update::begin(&f.dest(), "9AAAAAAAAAAA", expected).unwrap();
+    assert!(crate::uwp_package::update::Update::begin(&f.dest(), "9AAAAAAAAAAA", expected).is_err());
+    drop(update);
+    let control = Cancellation::default();
+    let mut selected = account(); selected.cancel_on_final = Some(control.clone());
+    let mut progress = Progress::new(false);
+    let scope = StoreScope { update: Some(expected), archive: None, selected_sku: None, accept_appx: true,
+        progress_json: false, progress_version: 1, control_stdin: false, market: "US", content_id: None };
+    assert!(acquire_or_update("9AAAAAAAAAAA", &f.dest(), None, Some(&f.tool()), &f.delivery, &mut selected, scope, &control, &mut progress).await.is_err());
+    assert_eq!(crate::uwp_package::inspect_package(f.dest().to_str().unwrap()).unwrap(), old);
+    execute_update(&f, &mut account(), expected).await.unwrap();
+}
+
+#[tokio::test]
+async fn package_update_publishes_newer_standalone_appx_and_frameworks() {
+    let f = Fixture::new();
+    f.require(&dependency("Framework.A", "1.0.0.0"));
+    f.framework("Framework.A", "1.0.0.0", "x64", "");
+    f.standalone(); f.state.lock().unwrap().appx = true;
+    execute(&f, &mut account(), None).await.unwrap();
+    let old = crate::uwp_package::inspect_package(f.dest().to_str().unwrap()).unwrap();
+    let manifest = MANIFEST.replace("Version=\"1.0.0.0\"", "Version=\"2.0.0.0\"")
+        .replace("<Applications>", &format!("<Dependencies>{}</Dependencies><Applications>", dependency("Framework.A", "1.0.0.0")));
+    f.replace_bytes(zip(&[("AppxManifest.xml", manifest.as_bytes()), ("bin/Test.exe", b"new executable")]));
+    {
+        let mut state = f.state.lock().unwrap();
+        state.catalog["Product"]["DisplaySkuAvailabilities"][0]["Sku"]["Properties"]["Packages"][0]["PackageFullName"] = json!("Test.App_2.0.0.0_x64__8wekyb3d8bbwe");
+        state.sync = state.sync.replace("Test.App_1.0.0.0", "Test.App_2.0.0.0");
+    }
+    let checked = crate::uwp_package::update::check_with(f.dest().to_str().unwrap(), "US", &f.delivery, &mut account()).await.unwrap();
+    assert_eq!(checked["installation"], old, "APPX checks must include Store readiness");
+    execute_update(&f, &mut account(), old["installationId"].as_str().unwrap()).await.unwrap();
+    let new = crate::uwp_package::inspect_package(f.dest().to_str().unwrap()).unwrap();
+    assert_eq!(new["packageFormat"], "APPX");
+    assert_eq!(new["version"], "2.0.0.0");
+    assert_eq!(new["frameworkCount"], 1);
+    assert_eq!(new["previousInstallationId"], old["installationId"]);
 }

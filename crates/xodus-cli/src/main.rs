@@ -14,9 +14,14 @@ mod uwp_package;
 #[cfg(target_os = "linux")]
 mod store_bundle;
 #[cfg(target_os = "linux")]
+mod encrypted_container;
+#[cfg(target_os = "linux")]
+mod encrypted_install;
+#[cfg(target_os = "linux")]
 mod bundle_operation;
 #[cfg(target_os = "linux")]
 mod store_delivery;
+mod package_limits;
 mod license;
 mod license_cache;
 mod installation_state;
@@ -40,6 +45,13 @@ const STREAMING_HELP: &str = "Nexus capabilities: update-recovery-v1";
 #[cfg(target_os = "linux")]
 #[derive(Args)]
 struct StorePackageArgs {
+    #[arg(long)]
+    selected_sku: Option<String>,
+    #[arg(long)]
+    installation_id: Option<String>,
+    /// Reuse an original local encrypted bundle with fresh Store authorization.
+    #[arg(long)]
+    archive: Option<String>,
     #[arg(long)]
     progress_json: bool,
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=2))]
@@ -111,25 +123,37 @@ enum SubCommand {
     #[command(about = "Acquire and verify a Store APPXBUNDLE using the selected license account", after_help = "Nexus capabilities: store-bundle-install-v1\nNexus capabilities: store-bundle-progress-v1\nNexus capabilities: store-bundle-progress-v2\nNexus capabilities: store-bundle-controls-v1")]
     InstallStoreBundle(StorePackageArgs),
     #[cfg(target_os = "linux")]
-    #[command(about = "Acquire and verify a supported Store package using the selected license account", after_help = "Nexus capabilities: store-package-install-v1\nNexus capabilities: store-appx-install-v1\nNexus capabilities: store-bundle-progress-v1\nNexus capabilities: store-bundle-progress-v2\nNexus capabilities: store-bundle-controls-v1")]
+    #[command(about = "Acquire and verify a supported Store package using the selected license account", after_help = "Nexus capabilities: store-package-install-v1\nNexus capabilities: store-appx-install-v1\nNexus capabilities: store-eappxbundle-install-v1\nNexus capabilities: store-eappx-install-v1\nNexus capabilities: store-bundle-progress-v1\nNexus capabilities: store-bundle-progress-v2\nNexus capabilities: store-bundle-controls-v1")]
     InstallStorePackage(StorePackageArgs),
+    #[cfg(target_os = "linux")]
+    #[command(about = "Safely replace an installed Store package, retaining the previous tree", after_help = "Nexus capabilities: store-package-update-v1\nNexus capabilities: store-bundle-progress-v1\nNexus capabilities: store-bundle-progress-v2\nNexus capabilities: store-bundle-controls-v1")]
+    UpdateStorePackage(StorePackageArgs),
+    #[cfg(target_os = "linux")]
+    #[command(about = "Check the current Store package version for a verified installation", after_help = "Nexus capabilities: store-package-update-v1")]
+    CheckPackageUpdate {
+        source: String,
+        #[arg(long, required = true)]
+        json: bool,
+        #[arg(long, default_value = "US")]
+        market: String,
+    },
     #[cfg(target_os = "linux")]
     #[command(about = "Validate a Store bundle installation without launching or accessing accounts", after_help = "Nexus capabilities: store-bundle-install-v1")]
     InspectBundle(InspectPackageArgs),
     #[cfg(target_os = "linux")]
-    #[command(about = "Validate an installed package without launching or accessing accounts", after_help = "Nexus capabilities: package-install-v1")]
+    #[command(about = "Validate an installed package without launching or accessing accounts", after_help = "Nexus capabilities: package-install-v1\nNexus capabilities: eappxbundle-launch-v1\nNexus capabilities: eappx-launch-v1")]
     InspectPackage(InspectPackageArgs),
     #[cfg(target_os = "linux")]
     #[command(about = "Prepare a verified Store bundle session without accessing accounts", after_help = "Nexus capabilities: store-bundle-launch-v1")]
     PrepareBundleLaunch(PreparePackageLaunchArgs),
     #[cfg(target_os = "linux")]
-    #[command(about = "Prepare a verified package launch without accessing accounts", after_help = "Nexus capabilities: package-launch-v1")]
+    #[command(about = "Prepare a verified package launch without accessing accounts", after_help = "Nexus capabilities: package-launch-v1\nNexus capabilities: eappxbundle-launch-v1\nNexus capabilities: eappx-launch-v1")]
     PreparePackageLaunch(PreparePackageLaunchArgs),
     #[cfg(target_os = "linux")]
     #[command(about = "Launch a verified Store bundle bound to its prepared identity", after_help = "Nexus capabilities: store-bundle-launch-v1")]
     RunStoreBundle(RunPackageArgs),
     #[cfg(target_os = "linux")]
-    #[command(about = "Launch a verified package bound to its prepared identity", after_help = "Nexus capabilities: package-launch-v1")]
+    #[command(about = "Launch a verified package bound to its prepared identity", after_help = "Nexus capabilities: package-launch-v1\nNexus capabilities: eappxbundle-launch-v1\nNexus capabilities: eappx-launch-v1")]
     RunPackage(RunPackageArgs),
 
     #[cfg(target_os = "linux")]
@@ -173,7 +197,7 @@ enum SubCommand {
         include_dlc: bool,
         #[arg(long, help = "Include x64 Store APPXBUNDLE installation choices")]
         include_bundles: bool,
-        #[arg(long, help = "Include eligible Store APPX and APPXBUNDLE game installation choices")]
+        #[arg(long, help = "Include eligible Store APPX, APPXBUNDLE and EAPPXBUNDLE game installation choices")]
         include_packages: bool,
     },
     #[command(about = "Inspect a local MSIXVC2 descriptor without signing in or extracting files")]
@@ -434,8 +458,16 @@ async fn dispatch_bundle_command(
     command: &SubCommand,
     installer: &mut impl store_bundle::Installer,
 ) -> Option<ExitCode> {
-    if let SubCommand::InstallStoreBundle(args) | SubCommand::InstallStorePackage(args) = command {
+    if let SubCommand::InstallStoreBundle(args) | SubCommand::InstallStorePackage(args) | SubCommand::UpdateStorePackage(args) = command {
+        let updating = matches!(command, SubCommand::UpdateStorePackage(_));
+        if updating != args.installation_id.is_some() || updating && args.archive.is_some() {
+            eprintln!("Store update: an update requires --installation-id and fresh Store acquisition");
+            return Some(ExitCode::FAILURE);
+        }
         let StorePackageArgs {
+            installation_id,
+            selected_sku,
+            archive,
             product,
             destination,
             version,
@@ -454,7 +486,10 @@ async fn dispatch_bundle_command(
                     version.as_deref(),
                     package_tool.as_deref(),
                     store_bundle::StoreScope {
-                        accept_appx: matches!(command, SubCommand::InstallStorePackage(_)),
+                        update: installation_id.as_deref(),
+                        archive: archive.as_deref(),
+                        selected_sku: selected_sku.as_deref(),
+                        accept_appx: !matches!(command, SubCommand::InstallStoreBundle(_)),
                         progress_version: *progress_version,
                         control_stdin: *control_stdin,
                         progress_json: *progress_json,
@@ -507,7 +542,7 @@ async fn dispatch_bundle_command(
     if let SubCommand::PackageInstallSupport(..) = command {
         println!(
             "{}",
-            serde_json::json!({"schema":1,"available":uwp_package::verifier_available(),"packageFormats":["APPXBUNDLE","APPX"],"storePackageFormats":["APPXBUNDLE","APPX"]})
+            serde_json::json!({"schema":1,"available":uwp_package::verifier_available(),"packageFormats":["APPXBUNDLE","APPX"],"storePackageFormats":["APPXBUNDLE","APPX","EAPPXBUNDLE","EAPPX"],"authorizedLocalPackageFormats":["EAPPXBUNDLE","EAPPX"]})
         );
         return Some(ExitCode::SUCCESS);
     }
@@ -669,6 +704,7 @@ async fn run_main() -> ExitCode {
         let InstallPackageArgs { path, destination, allow_unsigned, package_tool, framework, embedded_resources_only } = install;
         return uwp_package::install(path, destination, *allow_unsigned, package_tool.as_deref(), framework, *embedded_resources_only, matches!(&args.command, Some(SubCommand::InstallPackage(..))));
     }
+
     // Explicit provider selection happens BEFORE any global keychain init, so a
     // portable selection never touches the system wallet, and a rejected
     // selection never falls back to it.
@@ -764,6 +800,18 @@ async fn run_main() -> ExitCode {
                 Ok(TokenManager::with_keychain_and_memory())
             }
         };
+        if let SubCommand::CheckPackageUpdate { source, market, .. } = command {
+            return match uwp_package::update::check(source, market, open_tokens).await {
+                Ok(value) => {
+                    println!("{value}");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("Store update: {error}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
         let mut installer = store_bundle::SystemInstaller(open_tokens);
         if let Some(code) = dispatch_bundle_command(command, &mut installer).await {
             return code;
@@ -888,7 +936,7 @@ async fn run_main() -> ExitCode {
         #[cfg(target_os = "linux")]
         SubCommand::InstallBundle(..) | SubCommand::InstallPackage(..) => unreachable!(),
         #[cfg(target_os = "linux")]
-        SubCommand::InstallStoreBundle(..) | SubCommand::InstallStorePackage(..) => unreachable!(),
+        SubCommand::InstallStoreBundle(..) | SubCommand::InstallStorePackage(..) | SubCommand::UpdateStorePackage(..) | SubCommand::CheckPackageUpdate { .. } => unreachable!(),
         #[cfg(target_os = "linux")]
         SubCommand::InspectBundle(..) | SubCommand::InspectPackage(..) => unreachable!(),
         #[cfg(target_os = "linux")]

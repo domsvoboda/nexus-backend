@@ -13,7 +13,6 @@ use std::{
     path::{Component, Path, PathBuf},
     process::{Command, ExitCode},
 };
-use zip::ZipArchive;
 use crate::bundle_operation::Cancellation;
 
 #[path = "local_bundle_resources.rs"]
@@ -25,18 +24,80 @@ mod validation;
 #[path = "package_runtime.rs"]
 mod runtime;
 
+#[path = "package_update.rs"]
+pub(crate) mod update;
+
 #[path = "bundle_archive.rs"]
 mod bundle_archive;
 
 #[path = "package_archive.rs"]
 mod package_archive;
 
+#[path = "encrypted_package.rs"]
+mod encrypted_package;
+pub(crate) use encrypted_package::prepare_encrypted;
+
+/// Identity declared for the selected application by its enclosing container.
+struct ApplicationIdentity {
+    name: String,
+    publisher: String,
+    version: String,
+    architecture: String,
+}
+
+fn validate_application_identity(
+    declared: Option<&ApplicationIdentity>,
+    id: &BTreeMap<String, String>,
+) -> Result<()> {
+    if let Some(declared) = declared {
+        validate_version(&declared.version)?;
+        if required(id, "Name")? != declared.name
+            || required(id, "Publisher")? != declared.publisher
+            || required(id, "Version")? != declared.version
+        {
+            return Err("bundle and application identities differ".into());
+        }
+        if !required(id, "ProcessorArchitecture")?.eq_ignore_ascii_case(&declared.architecture) {
+            return Err("application architecture mismatch".into());
+        }
+    } else if !["x64", "neutral"].iter().any(|arch| {
+        id.get("ProcessorArchitecture")
+            .is_some_and(|value| value.eq_ignore_ascii_case(arch))
+    }) {
+        return Err("standalone APPX requires x64 or neutral architecture".into());
+    }
+    Ok(())
+}
+
+/// Validated package-relative files in an installation-owned layout. Container
+/// adapters retain original manifests/footprints and establish integrity before
+/// handing this value to shared package policy; no archive reader crosses it.
+struct PreparedLayout {
+    root: PathBuf,
+    files: Vec<InstalledFile>,
+}
+impl PreparedLayout {
+    fn read(&self, name: &str, limit: u64) -> Result<Vec<u8>> {
+        let relative = safe_path(name)?;
+        let file = File::open(self.root.join(relative))?;
+        if file.metadata()?.len() > limit {
+            return Err("package file exceeds size limit".into());
+        }
+        let mut bytes = Vec::new();
+        file.take(limit + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > limit {
+            return Err("package file exceeds size limit".into());
+        }
+        Ok(bytes)
+    }
+}
+
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const MAX_ARCHIVE: u64 = 16 * 1024 * 1024 * 1024;
-const MAX_CONTENT: u64 = 64 * 1024 * 1024 * 1024;
+use crate::package_limits::{MAX_ARCHIVE, MAX_CONTENT};
 const DISK_RESERVE: u64 = 64 * 1024 * 1024;
 const MAX_MANIFEST: u64 = 1024 * 1024;
-const MAX_FILES: usize = 10000;
+const MAX_INSTALLED_METADATA: u64 = 32 * 1024 * 1024;
+use crate::package_limits::MAX_FILES;
 const STATE: &str = ".xodus-bundle.json";
 
 /// Only formats with a complete installation and launch path belong here.
@@ -46,6 +107,10 @@ enum PackageFormat {
     AppxBundle,
     #[serde(rename = "APPX")]
     Appx,
+    #[serde(rename = "EAPPXBUNDLE")]
+    EAppxBundle,
+    #[serde(rename = "EAPPX")]
+    EAppx,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -56,6 +121,10 @@ struct Installed {
     package_format: Option<PackageFormat>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     store: Option<crate::store_delivery::Provenance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    verification_policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_installation_id: Option<String>,
     finalized: bool,
     name: String,
     publisher: String,
@@ -185,7 +254,7 @@ fn validate_version(version: &str) -> Result<()> {
     Ok(())
 }
 fn xml_elements(bytes: &[u8], root: &str) -> Result<Vec<(String, BTreeMap<String, String>)>> {
-    let mut r = Reader::from_reader(bytes);
+    let mut r = quick_xml::NsReader::from_reader(bytes);
     r.config_mut().expand_empty_elements = true;
     let mut out = Vec::new();
     let mut stack: Vec<String> = Vec::new();
@@ -204,7 +273,25 @@ fn xml_elements(bytes: &[u8], root: &str) -> Result<Vec<(String, BTreeMap<String
                 if stack.len() > 64 {
                     return Err("manifest nesting exceeds limit".into());
                 }
-                out.push((stack.join("/"), attrs(&e)?));
+                let path = stack.join("/");
+                let mut attributes = attrs(&e)?;
+                if path == "Package/Resources/Resource" {
+                    attributes.retain(|name, _| name != "xmlns" && !name.starts_with("xmlns:"));
+                    for attribute in e.attributes() {
+                        let attribute = attribute?;
+                        let (namespace, local) = r.resolver().resolve_attribute(attribute.key);
+                        if matches!(namespace, quick_xml::name::ResolveResult::Bound(ns)
+                            if ns.as_ref() == "http://schemas.microsoft.com/appx/manifest/uap/windows10")
+                            && matches!(local.as_ref(), "Scale" | "DXFeatureLevel")
+                        {
+                            let value = attributes.remove(attribute.key.as_ref()).ok_or("resource attribute missing")?;
+                            if attributes.insert(local.as_ref().to_owned(), value).is_some() {
+                                return Err("duplicate resource qualifier".into());
+                            }
+                        }
+                    }
+                }
+                out.push((path, attributes));
             }
             Event::End(_) => {
                 stack.pop().ok_or("malformed manifest")?;
@@ -227,103 +314,7 @@ fn xml_elements(bytes: &[u8], root: &str) -> Result<Vec<(String, BTreeMap<String
 }
 // ZIP item names are OPC URI names; manifests and installed paths are decoded
 // names. Decode exactly once, before path validation and collision detection.
-fn archive_path(name: &str) -> Result<PathBuf> {
-    let mut decoded = Vec::with_capacity(name.len());
-    let mut bytes = name.as_bytes().iter().copied();
-    while let Some(byte) = bytes.next() {
-        if byte == b'%' {
-            let high = bytes.next().and_then(|b| (b as char).to_digit(16));
-            let low = bytes.next().and_then(|b| (b as char).to_digit(16));
-            let (Some(high), Some(low)) = (high, low) else {
-                return Err("malformed OPC archive path".into());
-            };
-            let value = (high * 16 + low) as u8;
-            if matches!(value, b'/' | b'\\') {
-                return Err("encoded archive path separator".into());
-            }
-            decoded.push(value);
-        } else {
-            decoded.push(byte);
-        }
-    }
-    let name = String::from_utf8(decoded)?;
-    if name.chars().any(char::is_control) {
-        return Err("control character in archive path".into());
-    }
-    safe_path(&name)
-}
 
-fn archive_member<R: Read + Seek>(archive: &ZipArchive<R>, name: &str) -> Result<usize> {
-    let wanted = safe_path(name)?;
-    let mut selected = None;
-    for (index, member) in archive.file_names().enumerate() {
-        if archive_path(member.trim_end_matches('/'))? == wanted {
-            if selected.replace(index).is_some() {
-                return Err("duplicate archive path".into());
-            }
-        }
-    }
-    selected.ok_or_else(|| "specified file not found in archive".into())
-}
-
-fn validate_archive<R: Read + std::io::Seek>(zip: &mut ZipArchive<R>, control: &Cancellation) -> Result<u64> {
-    if zip.len() > MAX_FILES {
-        return Err("archive exceeds file count limit".into());
-    }
-    let mut total = 0u64;
-    let mut names = HashSet::new();
-    for i in 0..zip.len() {
-        if zip.by_index_raw(i)?.encrypted() {
-            return Err("encrypted archive entry is unsupported".into());
-        }
-        let mut f = zip.by_index(i)?;
-        let n = f.name().trim_end_matches('/');
-        let path = archive_path(n)?;
-        if !names.insert(runtime::case_key(&path.to_string_lossy())) {
-            return Err("duplicate archive path".into());
-        }
-        if f.unix_mode().is_some_and(|m| {
-            m & 0o170000 != 0 && m & 0o170000 != 0o100000 && m & 0o170000 != 0o040000
-        }) {
-            return Err("archive links or special files are unsupported".into());
-        }
-        total = total.checked_add(f.size()).ok_or("archive size overflow")?;
-        if total > MAX_CONTENT || f.size() > MAX_ARCHIVE {
-            return Err("archive exceeds size limit".into());
-        }
-        if (path.to_string_lossy().eq_ignore_ascii_case("AppxManifest.xml")
-            || path
-                .to_string_lossy()
-                .eq_ignore_ascii_case("AppxMetadata/AppxBundleManifest.xml"))
-            && f.size() > MAX_MANIFEST
-        {
-            return Err("manifest exceeds size limit".into());
-        }
-        let expected = f.size();
-        let copied = control.copy(&mut (&mut f).take(expected + 1), &mut std::io::sink())?;
-        if copied != expected {
-            return Err("archive entry size does not match its declared size".into());
-        }
-    }
-    Ok(total)
-}
-fn read_entry<R: Read + std::io::Seek>(
-    zip: &mut ZipArchive<R>,
-    name: &str,
-    limit: u64,
-) -> Result<Vec<u8>> {
-    let index = archive_member(zip, name)?;
-    let f = zip.by_index(index)?;
-    if f.size() > limit {
-        return Err("archive entry exceeds size limit".into());
-    }
-    let mut out = Vec::new();
-    f.take(limit + 1).read_to_end(&mut out)?;
-    if out.len() as u64 > limit {
-        return Err("archive entry exceeds size limit".into());
-    }
-    Ok(out)
-}
 fn verifier_path(tool: Option<&str>) -> PathBuf {
     if let Some(tool) = tool { return tool.into(); }
     if let Ok(exe) = std::env::current_exe() {
@@ -394,37 +385,14 @@ fn snapshot_archive(
         expected.checked_add(reserved).ok_or("disk size overflow")?,
     )?;
     let mut snapshot = tempfile::NamedTempFile::new_in(work)?;
-    let copied = control.copy(&mut (&mut source).take(expected + 1), &mut snapshot)?;
+    control.stage("snapshotting", Some(expected));
+    let (copied, hash) = control.copy_hashed(&mut (&mut source).take(expected + 1), &mut snapshot)?;
     if copied != expected {
         return Err("archive changed size while copying".into());
     }
     snapshot.flush()?;
-    let hash = hash_file_controlled(snapshot.path(), control)?;
     snapshot.rewind()?;
     Ok((snapshot, hash))
-}
-
-fn copy_member<R: Read + Seek>(
-    archive: &mut ZipArchive<R>,
-    name: &str,
-    work: &Path,
-    control: &Cancellation,
-) -> Result<tempfile::NamedTempFile> {
-    let index = archive_member(archive, name)?;
-    let mut entry = archive.by_index(index)?;
-    let expected = entry.size();
-    if expected > MAX_ARCHIVE {
-        return Err("archive entry exceeds size limit".into());
-    }
-    require_space(work, expected)?;
-    let mut copy = tempfile::NamedTempFile::new_in(work)?;
-    let copied = control.copy(&mut (&mut entry).take(expected + 1), &mut copy)?;
-    if copied != expected {
-        return Err("archive entry size does not match its declared size".into());
-    }
-    copy.flush()?;
-    copy.rewind()?;
-    Ok(copy)
 }
 
 fn read_manifest(path: &Path) -> Result<Vec<u8>> {
@@ -472,7 +440,7 @@ impl PreparedPackage {
     }
     fn save(&self, state: &Installed) -> Result<()> {
         let bytes = serde_json::to_vec(state)?;
-        if bytes.len() as u64 > MAX_MANIFEST {
+        if bytes.len() as u64 > MAX_INSTALLED_METADATA {
             return Err("installed metadata exceeds limit".into());
         }
         fs::write(self.0.path().join(STATE), bytes)?;
@@ -504,12 +472,16 @@ impl PreparedPackage {
         binding: &crate::store_delivery::Binding,
         requirement: &Requirement,
         tool: Option<&str>,
+        control: &Cancellation,
     ) -> Result<()> {
         let mut state = self.state()?;
         if state.frameworks.len() >= MAX_FRAMEWORKS {
             return Err("framework graph exceeds limit".into());
         }
         let manifest = vec![(
+            "Package/Identity".into(),
+            BTreeMap::from([("Name".into(), state.name.clone()), ("ProcessorArchitecture".into(), state.architecture.clone())]),
+        ), (
             "Package/Dependencies/PackageDependency".into(),
             BTreeMap::from([
                 ("Name".into(), requirement.name.clone()),
@@ -517,7 +489,7 @@ impl PreparedPackage {
                 ("MinVersion".into(), requirement.minimum.clone()),
             ]),
         )];
-        let reserve = state
+        let closure_size = state
             .files
             .iter()
             .chain(state.frameworks.iter().flat_map(|f| &f.files))
@@ -534,10 +506,11 @@ impl PreparedPackage {
             work.path(),
             false,
             tool,
-            reserve,
+            closure_size,
+            0,
             Some(binding),
             true,
-            &self.1,
+            control,
         )?;
         let mut framework = prepared.remove(0);
         let layout = format!("frameworks/{}", state.frameworks.len());
@@ -592,6 +565,31 @@ pub(crate) fn prepare_staged_format(
     control: &Cancellation,
     accept_appx: bool,
 ) -> Result<PreparedPackage> {
+    prepare_staged_format_inner(input, dest, allow_unsigned, tool, frameworks, embedded_resources_only, store, control, accept_appx, None)
+}
+
+/// Only the Store acquisition boundary may transfer ownership of its private
+/// archive. Caller-owned local inputs always use the snapshotting wrapper.
+pub(crate) fn prepare_owned_store(
+    input: tempfile::TempPath, dest: &Path, tool: Option<&str>,
+    store: &crate::store_delivery::Binding, control: &Cancellation, accept_appx: bool,
+) -> Result<PreparedPackage> {
+    let path = input.to_path_buf();
+    prepare_staged_format_inner(&path, dest, false, tool, &[], false, Some(store), control, accept_appx, Some(input))
+}
+
+fn prepare_staged_format_inner(
+    input: &Path,
+    dest: &Path,
+    allow_unsigned: bool,
+    tool: Option<&str>,
+    frameworks: &[String],
+    embedded_resources_only: bool,
+    store: Option<&crate::store_delivery::Binding>,
+    control: &Cancellation,
+    accept_appx: bool,
+    owned: Option<tempfile::TempPath>,
+) -> Result<PreparedPackage> {
     if store.is_some() && (allow_unsigned || embedded_resources_only || !frameworks.is_empty()) {
         return Err("Store preparation does not accept local development options".into());
     }
@@ -610,16 +608,15 @@ pub(crate) fn prepare_staged_format(
     let work = tempfile::Builder::new()
         .prefix(".xodus-bundle-verify-")
         .tempdir_in(parent)?;
-    let (snapshot, hash) = snapshot_archive(input, work.path(), 0, control)?;
+    let (snapshot, hash) = if let Some(path) = owned {
+        let hash = hash_file_controlled(&path, control)?;
+        (tempfile::NamedTempFile::from_parts(File::open(&path)?, path), hash)
+    } else { snapshot_archive(input, work.path(), 0, control)? };
     let mut package = package_archive::PackageArchive::open(
         &snapshot, &hash, work.path(), embedded_resources_only, store, control, accept_appx,
     )?;
     let app_size = package.application_size();
-    let mut app = package.application()?;
-    let manifest = xml_elements(
-        &read_entry(&mut app, "AppxManifest.xml", MAX_MANIFEST)?,
-        "Package",
-    )?;
+    let manifest = xml_elements(&package.manifest()?, "Package")?;
     if manifest.iter().any(|(n, _)| {
         n == "Package/Dependencies/MainPackageDependency"
             || (n == "Package/Properties/ResourcePackage"
@@ -640,7 +637,7 @@ pub(crate) fn prepare_staged_format(
     }
     let id = &ids[0].1;
     validate_version(required(id, "Version")?)?;
-    package.validate_application(id)?;
+    validate_application_identity(package.application_identity(), id)?;
     let application = &applications[0].1;
     let architecture = required(id, "ProcessorArchitecture")?;
     let exe = required(application, "Executable")?;
@@ -649,6 +646,8 @@ pub(crate) fn prepare_staged_format(
         schema: if store.is_some() { 2 } else { 1 },
         package_format: Some(package.format()),
         store: store.map(|s| s.provenance.clone()),
+        verification_policy: None,
+        previous_installation_id: None,
         finalized: store.is_none(),
         name: required(id, "Name")?.into(),
         publisher: required(id, "Publisher")?.into(),
@@ -687,42 +686,46 @@ pub(crate) fn prepare_staged_format(
             allow_unsigned,
             tool,
             app_size,
+            app_size,
             None,
             matches!(state.package_format, Some(PackageFormat::Appx)),
             control,
         )?
     };
     if store.is_some() {
-        package.prepare_resources(stage.path(), work.path(), &mut state, &mut app, control)?;
-    }
-    require_space(parent, app_size)?;
-    let layout = stage.path().join("app");
-    fs::create_dir(&layout)?;
-    for i in 0..app.len() {
-        let mut f = app.by_index(i)?;
-        let relative = archive_path(f.name().trim_end_matches('/'))?;
-        let path = layout.join(&relative);
-        if f.is_dir() {
-            fs::create_dir_all(path)?;
-        } else {
-            if let Some(p) = path.parent() {
-                fs::create_dir_all(p)?;
+        if let Some(bundle) = package.resource_bundle().map(<[u8]>::to_vec) {
+            state.resources = resources::prepare(
+                &xml_elements(&bundle, "Bundle")?,
+                stage.path(),
+                &state,
+                |member, root| package.extract_resource(member, root, work.path(), control),
+            )?;
+            if !state.resources.is_empty() {
+                state.schema = 4;
+                fs::write(stage.path().join("resource-bundle.xml"), &bundle)?;
+                state.resource_bundle_sha256 = Some(format!("{:x}", Sha256::digest(&bundle)));
             }
-            let mut out = File::options().write(true).create_new(true).open(&path)?;
-            let expected = f.size();
-            let copied = control.copy(&mut (&mut f).take(expected + 1), &mut out)?;
-            if copied != expected {
-                return Err("archive entry size does not match its declared size".into());
-            }
-            out.flush()?;
-            state.files.push(InstalledFile {
-                path: relative.to_string_lossy().into_owned(),
-                size: copied,
-                sha256: hash_file_controlled(&path, control)?,
-            });
         }
     }
-    if matches!(state.package_format, Some(PackageFormat::Appx)) {
+    require_space(parent, app_size)?;
+    let app = package.extract_application(&stage.path().join("app"), control)?;
+    finish_layout(stage, app, state, exe, control)
+}
+
+/// Shared readiness policy consumes intact layouts, independent of their container.
+fn finish_layout(
+    stage: tempfile::TempDir,
+    app: PreparedLayout,
+    mut state: Installed,
+    exe: &str,
+    control: &Cancellation,
+) -> Result<PreparedPackage> {
+    if !state.resources.is_empty() && app.files.iter().any(|file| file.path == "resources.pri") {
+        resources::validate_application_pri_bytes(&app.read("resources.pri", 64 * 1024 * 1024)?)?;
+    }
+    let layout = app.root;
+    state.files = app.files;
+    if matches!(state.package_format, Some(PackageFormat::Appx | PackageFormat::EAppxBundle | PackageFormat::EAppx)) {
         resources::validate_embedded_application(&state, &layout)?;
     }
     state.executable = resolve_executable(exe, &state.files)?;
@@ -732,7 +735,7 @@ pub(crate) fn prepare_staged_format(
         b"bundle-v1\n",
     )?;
     let serialized = serde_json::to_vec(&state)?;
-    if serialized.len() as u64 > MAX_MANIFEST {
+    if serialized.len() as u64 > MAX_INSTALLED_METADATA {
         return Err("installed metadata exceeds size limit".into());
     }
     let mut f = File::create(stage.path().join(STATE))?;
@@ -760,6 +763,10 @@ fn hash_file_controlled(path: &Path, control: &Cancellation) -> Result<String> {
     if file.metadata()?.len() > MAX_ARCHIVE {
         return Err("installed file exceeds size limit".into());
     }
+    control.stage("hashing", Some(file.metadata()?.len()));
+    hash_file_contents(file, control)
+}
+fn hash_file_contents(file: File, control: &Cancellation) -> Result<String> {
     let mut file = file.take(MAX_ARCHIVE + 1);
     let mut total = 0u64;
     let mut digest = Sha256::new();
@@ -775,6 +782,7 @@ fn hash_file_controlled(path: &Path, control: &Cancellation) -> Result<String> {
             return Err("installed file exceeds size limit".into());
         }
         digest.update(&buf[..count]);
+        control.advance(count as u64);
     }
     Ok(format!("{:x}", digest.finalize()))
 }
@@ -784,7 +792,7 @@ fn launch_inner(source: &Path, wine: &str) -> Result<u8> {
 }
 
 fn execute_bundle(mut command: Command, source: &Path, state: &Installed) -> Result<u8> {
-    if matches!(state.package_format, Some(PackageFormat::Appx)) {
+    if matches!(state.package_format, Some(PackageFormat::Appx | PackageFormat::EAppxBundle | PackageFormat::EAppx)) {
         session_contexts(source.to_str().ok_or("non-UTF-8 installation path")?, state)?;
     }
     use std::os::unix::process::ExitStatusExt;
@@ -822,7 +830,7 @@ fn installation_identity(state: &Installed) -> Result<serde_json::Value> {
     let store = state.store.as_ref();
     Ok(serde_json::json!({"schema":1,"packageFormat":state.package_format.unwrap_or(PackageFormat::AppxBundle),
         "productId":store.map(|s| &s.product),"contentId":store.map(|s| &s.content_id),
-        "installationId":installation_id,"packageFullName":store.map(|s| &s.package_full_name),
+        "installationId":installation_id,"previousInstallationId":state.previous_installation_id,"packageFullName":store.map(|s| &s.package_full_name),
         "packageName":state.name,"applicationId":state.application,"publisher":state.publisher,
         "version":state.version,"architecture":state.architecture,
         "frameworkCount":state.frameworks.len(),"resourceCount":state.resources.len()}))
@@ -838,6 +846,10 @@ fn store_identity(state: &Installed) -> Result<serde_json::Value> {
 
 fn package_identity(state: &Installed) -> Result<serde_json::Value> {
     let mut identity = installation_identity(state)?;
+    if let Some(policy) = &state.verification_policy {
+        identity["verificationPolicy"] = policy.clone().into();
+        identity["publisherSignatureVerified"] = false.into();
+    }
     identity["ready"] = true.into();
     identity["storeReady"] = state.store.is_some().into();
     identity["unsignedDevelopment"] = state.unsigned_development.into();
@@ -885,7 +897,10 @@ fn session_contexts(source: &str, state: &Installed) -> Result<serde_json::Value
         if let Some(item) = matches.first() {
             let bytes = read_manifest(&root.join(safe_path(&item.path)?))?;
             if bytes.len() > 65536 { return Err("Xbox session configuration exceeds limit".into()); }
-            let value: serde_json::Value = serde_json::from_slice(&bytes)?;
+            // Store packages may ship JSON with a UTF-8 BOM. Ignore only that
+            // encoding marker; keep the inventoried file bytes and validation intact.
+            let json = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+            let value: serde_json::Value = serde_json::from_slice(json)?;
             let parsed = match &value["TitleId"] {
                 serde_json::Value::Number(number) => number.as_u64().and_then(|n| u32::try_from(n).ok()),
                 serde_json::Value::String(text) if !text.is_empty() && text.len() <= 10 && text.is_ascii() => {
@@ -910,10 +925,18 @@ fn session_contexts(source: &str, state: &Installed) -> Result<serde_json::Value
     let mut context=Vec::new();
     if let Some(title)=title {
         let package=format!("{}_{}",state.name,crate::store_delivery::publisher_id(&state.publisher));
-        context.push(match client {
+        let entry = match client {
             Some(client)=>serde_json::json!({"package":package,"title":title,"client":client,"credential_mode":"app-scoped"}),
-            None=>serde_json::json!({"package":package,"title":title,"credential_mode":"user-only"}),
-        });
+            None=> {
+                let client = xodus::package_identity::package_client(&package).ok_or("invalid package Xbox identity")?;
+                // Keep an explicit account-only lease for the legacy save API.
+                // Service access uses the package's own MSA identity, and the
+                // runtime must verify the resulting issuer title claim.
+                context.push(serde_json::json!({"package":package,"title":title,"client":client,"credential_mode":"app-scoped"}));
+                serde_json::json!({"package":package,"title":title,"credential_mode":"user-only"})
+            },
+        };
+        context.push(entry);
     }
     Ok(serde_json::to_value(context)?)
 }
@@ -927,16 +950,20 @@ fn validated_launch(source: &Path, wine: &str) -> Result<(Command, Installed)> {
         return Err("invalid installed bundle marker".into());
     }
     let state_file = File::open(source.join(STATE))?;
-    if state_file.metadata()?.len() > MAX_MANIFEST {
+    if state_file.metadata()?.len() > MAX_INSTALLED_METADATA {
         return Err("installed metadata exceeds limit".into());
     }
     let mut data = Vec::new();
-    state_file.take(MAX_MANIFEST + 1).read_to_end(&mut data)?;
-    if data.len() as u64 > MAX_MANIFEST {
+    state_file.take(MAX_INSTALLED_METADATA + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > MAX_INSTALLED_METADATA {
         return Err("installed metadata exceeds limit".into());
     }
     let s: Installed = serde_json::from_slice(&data)?;
-    if !matches!(s.schema, 1 | 2 | 3 | 4)
+    let encrypted = matches!(s.package_format, Some(PackageFormat::EAppxBundle | PackageFormat::EAppx));
+    if encrypted != matches!(s.schema, 5 | 6)
+        || (encrypted && (s.store.is_none() || s.verification_policy.as_deref() != Some("microsoft-delivery") || s.verification_tool.is_some() || s.unsigned_development || s.embedded_resources_only))
+        || (!encrypted && s.verification_policy.is_some())
+        || !matches!(s.schema, 1 | 2 | 3 | 4 | 5 | 6)
         || (matches!(s.schema, 2 | 3 | 4)
             && (s.store.is_none()
                 || s.verification_tool.as_ref().is_none_or(|s| s.is_empty())
@@ -944,18 +971,17 @@ fn validated_launch(source: &Path, wine: &str) -> Result<(Command, Installed)> {
                 || s.embedded_resources_only
                 || (s.schema == 2 && !s.frameworks.is_empty())))
         || (s.schema == 1 && s.store.is_some())
-        || (s.schema != 4 && !s.resources.is_empty())
-        || (s.schema == 4 && (s.resources.is_empty() || s.resource_bundle_sha256.is_none()))
-        || (s.schema != 4 && s.resource_bundle_sha256.is_some())
+        || (!matches!(s.schema, 4 | 6) && !s.resources.is_empty())
+        || (matches!(s.schema, 4 | 6) && (s.resources.is_empty() || s.resource_bundle_sha256.is_none()))
+        || (!matches!(s.schema, 4 | 6) && s.resource_bundle_sha256.is_some())
         || !s.finalized
         || s.layout != "app"
         || s.name.is_empty()
         || s.publisher.is_empty()
         || s.version.is_empty()
         || s.application.is_empty()
-        || !["x64", "neutral"]
-            .iter()
-            .any(|a| s.architecture.eq_ignore_ascii_case(a))
+        || !(["x64", "neutral"].iter().any(|a| s.architecture.eq_ignore_ascii_case(a))
+            || (matches!(s.package_format, Some(PackageFormat::EAppx)) && s.architecture.eq_ignore_ascii_case("x86")))
         || s.source_sha256.len() != 64
         || !s.source_sha256.bytes().all(|b| b.is_ascii_hexdigit())
     {
@@ -963,7 +989,7 @@ fn validated_launch(source: &Path, wine: &str) -> Result<(Command, Installed)> {
     }
     validate_version(&s.version)?;
     if let Some(provenance) = &s.store {
-        let appx = matches!(s.package_format, Some(PackageFormat::Appx));
+        let appx = matches!(s.package_format, Some(PackageFormat::Appx | PackageFormat::EAppx));
         let parts: Vec<_> = provenance.package_full_name.split('_').collect();
         if parts.get(3).copied() != Some(if appx { "" } else { "~" })
             || (appx && (parts.get(1).copied() != Some(s.version.as_str())
@@ -1024,7 +1050,7 @@ fn validated_launch(source: &Path, wine: &str) -> Result<(Command, Installed)> {
     {
         return Err("installed executable does not match manifest inventory".into());
     }
-    if s.store.is_some() || matches!(s.package_format, Some(PackageFormat::Appx)) {
+    if s.store.is_some() || matches!(s.package_format, Some(PackageFormat::Appx | PackageFormat::EAppxBundle | PackageFormat::EAppx)) {
         let ids: Vec<_> = installed_manifest
             .iter()
             .filter(|(n, _)| n == "Package/Identity")
@@ -1040,7 +1066,7 @@ fn validated_launch(source: &Path, wine: &str) -> Result<(Command, Installed)> {
             || required(&ids[0].1, "Version")? != s.version
             || required(&ids[0].1, "ProcessorArchitecture")? != s.architecture
             || required(&apps[0].1, "Id")? != s.application
-            || (s.store.is_some() && matches!(s.package_format, Some(PackageFormat::Appx))
+            || (s.store.is_some() && matches!(s.package_format, Some(PackageFormat::Appx | PackageFormat::EAppx))
                 && ids[0].1.get("ResourceId").is_some_and(|value| !value.is_empty()))
         {
             return Err("installed Store application identity mismatch".into());
@@ -1074,9 +1100,7 @@ fn validated_launch(source: &Path, wine: &str) -> Result<(Command, Installed)> {
                     .source_sha256
                     .bytes()
                     .all(|b| b.is_ascii_hexdigit())
-                || !["x64", "neutral"]
-                    .iter()
-                    .any(|a| framework.architecture.eq_ignore_ascii_case(a))
+                || !framework_architecture_matches(&s.architecture, &framework.architecture)
             {
                 return Err("invalid installed framework metadata".into());
             }
@@ -1100,7 +1124,7 @@ fn validated_launch(source: &Path, wine: &str) -> Result<(Command, Installed)> {
                 || required(&ids[0].1, "ProcessorArchitecture")? != framework.architecture
                 || elements.iter().any(|(n, _)| {
                     n == "Package/Dependencies/MainPackageDependency"
-                        || (s.schema < 3 && !matches!(s.package_format, Some(PackageFormat::Appx)) && n == "Package/Dependencies/PackageDependency")
+                        || (s.schema < 3 && !matches!(s.package_format, Some(PackageFormat::Appx | PackageFormat::EAppx)) && n == "Package/Dependencies/PackageDependency")
                         || n == "Package/Properties/ResourcePackage"
                 })
             {
@@ -1149,14 +1173,29 @@ fn validated_launch(source: &Path, wine: &str) -> Result<(Command, Installed)> {
         command.env("WINEPATH", winepath);
     }
     validate_graph(&graph, &s.frameworks, true)?;
-    if matches!(s.package_format, Some(PackageFormat::Appx)) {
+    if matches!(s.package_format, Some(PackageFormat::Appx | PackageFormat::EAppxBundle | PackageFormat::EAppx)) {
         package_archive::validate_standalone_manifest(&read_manifest(&root.join("AppxManifest.xml"))?)?;
-        if !s.resources.is_empty() || s.resource_bundle_sha256.is_some() {
+        if matches!(s.package_format, Some(PackageFormat::Appx | PackageFormat::EAppx)) && (!s.resources.is_empty() || s.resource_bundle_sha256.is_some()) {
             return Err("unsupported standalone APPX resource evidence".into());
         }
         resources::validate_embedded_application(&s, &root)?;
     }
     resources::configure_run(&s, &base, &mut command)?;
+    // Only a fully validated installation declares its mode. Wine binds this
+    // process-scoped metadata to the exact application identity and manifest;
+    // it conveys neither publisher-signature verification nor Store licensing.
+    let manifest = s.files.iter().find(|item| runtime::case_key(&item.path) == "APPXMANIFEST.XML")
+        .ok_or("application manifest missing from inventory")?;
+    let full_name = format!("{}_{}_{}__{}", s.name, s.version, s.architecture,
+        crate::store_delivery::publisher_id(&s.publisher));
+    command.env("WINE_APPX_LAUNCH_MODE", if s.unsigned_development { "development" } else { "normal" })
+        .env("WINE_APPX_LAUNCH_PACKAGE", full_name)
+        .env("WINE_APPX_LAUNCH_ROOT", runtime::windows_path(&root)?)
+        .env("WINE_APPX_LAUNCH_MANIFEST_SHA256", &manifest.sha256);
+    command.env_remove("NEXUS_UWP_STORE_PRODUCT_ID");
+    if let Some(store) = &s.store {
+        command.env("NEXUS_UWP_STORE_PRODUCT_ID", &store.product);
+    }
     command.arg(file).current_dir(root);
     Ok((command, s))
 }
@@ -1223,7 +1262,8 @@ fn prepare_frameworks(
     stage: &Path,
     allow_unsigned: bool,
     tool: Option<&str>,
-    reserved: u64,
+    existing_or_pending_layout_size: u64,
+    pending_application_space: u64,
     binding: Option<&crate::store_delivery::Binding>,
     transitive: bool,
     control: &Cancellation,
@@ -1242,20 +1282,23 @@ fn prepare_frameworks(
             .cloned().unwrap_or_else(|| "application".into()),
         requirements(manifest)?,
     )];
-    let mut reserved = reserved;
+    // Existing layouts already reduce the available space on this filesystem.
+    let mut closure_size = existing_or_pending_layout_size;
     let mut frameworks = Vec::new();
     for input in inputs {
         let work = tempfile::tempdir_in(stage)?;
-        let (snapshot, hash) = snapshot_archive(Path::new(input), work.path(), reserved, control)?;
-        let mut archive = ZipArchive::new(snapshot.reopen()?)?;
-        let expanded = validate_archive(&mut archive, control)?;
+        let mut archive = package_archive::FrameworkArchive::open(
+            Path::new(input), work.path(), pending_application_space, control,
+        )?;
+        let expanded = archive.expanded;
+        let hash = archive.sha256.clone();
         if expanded
-            .checked_add(reserved)
+            .checked_add(closure_size)
             .is_none_or(|n| n > MAX_CONTENT)
         {
             return Err("framework closure exceeds expanded size limit".into());
         }
-        let xml = read_entry(&mut archive, "AppxManifest.xml", MAX_MANIFEST)?;
+        let xml = archive.manifest()?;
         let elements = xml_elements(&xml, "Package")?;
         if !framework_property(&xml)?
             || elements.iter().any(|(n, _)| {
@@ -1291,9 +1334,8 @@ fn prepare_frameworks(
                 return Err("framework delivery identity mismatch".into());
             }
         }
-        if !["x64", "neutral"]
-            .iter()
-            .any(|a| arch.eq_ignore_ascii_case(a))
+        let application_architecture = required(&manifest.iter().find(|(path, _)| path == "Package/Identity").ok_or("application identity missing")?.1, "ProcessorArchitecture")?;
+        if !framework_architecture_matches(application_architecture, arch)
         {
             return Err("incompatible framework architecture".into());
         }
@@ -1314,53 +1356,20 @@ fn prepare_frameworks(
         if !allow_unsigned {
             require_space(
                 stage,
-                expanded.checked_add(reserved).ok_or("disk size overflow")?,
+                expanded.checked_add(pending_application_space).ok_or("disk size overflow")?,
             )?;
             let verification = tempfile::tempdir_in(stage)?;
-            let status = control.verify(Command::new(verifier_path(tool))
-                .args(["unpack", "-p"])
-                .arg(snapshot.path())
-                .arg("-d")
-                .arg(verification.path().join("output"))
-                )?;
-            if !status.success() {
-                return Err("Microsoft makemsix rejected framework verification".into());
-            }
+            archive.verify(verification.path(), tool, control)?;
         }
         require_space(
             stage,
-            expanded.checked_add(reserved).ok_or("disk size overflow")?,
+            expanded.checked_add(pending_application_space).ok_or("disk size overflow")?,
         )?;
         let layout = format!("frameworks/{}", frameworks.len());
         let root = stage.join(&layout);
-        fs::create_dir_all(&root)?;
-        let mut files = Vec::new();
-        for i in 0..archive.len() {
-            let mut entry = archive.by_index(i)?;
-            let relative = archive_path(entry.name().trim_end_matches('/'))?;
-            let path = root.join(&relative);
-            if entry.is_dir() {
-                fs::create_dir_all(path)?;
-                continue;
-            }
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let mut out = File::options().write(true).create_new(true).open(&path)?;
-            let expected = entry.size();
-            let copied = control.copy(&mut (&mut entry).take(expected + 1), &mut out)?;
-            if copied != expected {
-                return Err("framework entry size mismatch".into());
-            }
-            out.flush()?;
-            files.push(InstalledFile {
-                path: relative.to_string_lossy().into_owned(),
-                size: copied,
-                sha256: hash_file_controlled(&path, control)?,
-            });
-        }
+        let prepared = archive.extract(&root, control)?;
         graph.push((name.into(), requirements(&elements)?));
-        reserved = reserved.checked_add(expanded).ok_or("framework size overflow")?;
+        closure_size = closure_size.checked_add(expanded).ok_or("framework size overflow")?;
         frameworks.push(InstalledFramework {
             store: binding.map(|b| b.provenance.clone()),
             name: name.into(),
@@ -1369,7 +1378,7 @@ fn prepare_frameworks(
             architecture: arch.into(),
             layout,
             source_sha256: hash,
-            files,
+            files: prepared.files,
         });
     }
     if transitive && binding.is_none() {
@@ -1378,6 +1387,13 @@ fn prepare_frameworks(
         return Err("unresolved required framework dependency".into());
     }
     Ok(frameworks)
+}
+
+/// Compatible-neutral packages use the existing x64 execution default. An x86
+/// package needs x86 (or neutral) frameworks even on an x64 WoW64 host.
+pub(crate) fn framework_architecture_matches(application: &str, framework: &str) -> bool {
+    let architecture = if application.eq_ignore_ascii_case("x86") { "x86" } else { "x64" };
+    framework.eq_ignore_ascii_case("neutral") || framework.eq_ignore_ascii_case(architecture)
 }
 
 pub(crate) const MAX_FRAMEWORKS: usize = 32;
@@ -1487,4 +1503,26 @@ fn validate_graph(
         return Err("installed framework dependencies are unresolved".into());
     }
     Ok(missing)
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::*;
+
+    #[test]
+    fn game_sized_files_reach_streaming_integrity_checks() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        file.as_file().set_len(56_649_262_951).unwrap();
+        let control = Cancellation::default();
+        control.cancel();
+        assert_eq!(
+            hash_file_controlled(file.path(), &control).unwrap_err().to_string(),
+            "installation-interrupted"
+        );
+        file.as_file().set_len(MAX_ARCHIVE + 1).unwrap();
+        assert_eq!(
+            hash_file_controlled(file.path(), &Cancellation::default()).unwrap_err().to_string(),
+            "installed file exceeds size limit"
+        );
+    }
 }

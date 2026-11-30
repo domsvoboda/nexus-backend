@@ -65,7 +65,8 @@ impl Context {
                     .all(|b| b.is_ascii_alphanumeric() || b"._-{}".contains(&b))
         };
         safe(&self.package) && match self.credential_mode {
-            CredentialMode::AppScoped => safe(&self.client),
+            CredentialMode::AppScoped => safe(&self.client) && (!self.client.starts_with("S-1-15-2-")
+                || xodus::package_identity::package_client(&self.package).as_ref() == Some(&self.client)),
             CredentialMode::UserOnly => self.client.is_empty(),
         }
     }
@@ -528,6 +529,10 @@ impl Issuer for Network {
 // HostingApp is the existing account-flow host identity, never a title client.
 fn ticket_plan(req: &Request) -> (String, Vec<(String, Option<soap::PolicyReference>)>) {
     let (host, scope, policy) = match req.credential_mode {
+        CredentialMode::AppScoped if req.client.starts_with("S-1-15-2-") => (
+            "{d6d5a677-0872-4ab0-9442-bb792fce85c5}".into(),
+            format!("scope=xboxlive.signin&api-version=2.0&clientid=ms-app://{}", req.client),
+            soap::PolicyReference::token_broker()),
         CredentialMode::AppScoped => (req.client.clone(), format!("scope=xboxlive.signin&api-version=2.0&clientid={}", req.client), soap::PolicyReference::token_broker()),
         CredentialMode::UserOnly => ("{d6d5a677-0872-4ab0-9442-bb792fce85c5}".into(), "user.auth.xboxlive.com".into(), soap::PolicyReference::mbi_ssl()),
     };

@@ -72,7 +72,7 @@ fn local_bundle_installs_and_launches_without_credentials() {
     let runner = dir.path().join("runner");
     fs::write(
         &runner,
-        "#!/bin/sh\nprintf '%s\\n%s\\n%s\\n%s\\n' \"$PWD\" \"$1\" \"$WINEPREFIX\" \"$WINEPATH\" > \"$OUTPUT\"\n",
+        "#!/bin/sh\nprintf '%s\\n%s\\n%s\\n%s\\n' \"$PWD\" \"$1\" \"$WINEPREFIX\" \"$WINEPATH\" > \"$OUTPUT\"\nprintf '%s\\n%s\\n%s\\n%s\\n' \"$WINE_APPX_LAUNCH_MODE\" \"$WINE_APPX_LAUNCH_PACKAGE\" \"$WINE_APPX_LAUNCH_ROOT\" \"$WINE_APPX_LAUNCH_MANIFEST_SHA256\" >> \"$OUTPUT\"\ntest \"${NEXUS_UWP_STORE_PRODUCT_ID-unset}\" = unset || exit 5\n",
     )
     .unwrap();
     use std::os::unix::fs::PermissionsExt;
@@ -82,6 +82,11 @@ fn local_bundle_installs_and_launches_without_credentials() {
         .args(["run", install.to_str().unwrap(), runner.to_str().unwrap()])
         .env("WINEPREFIX", "test-prefix")
         .env("WINEPATH", "test-framework-path")
+        .env("NEXUS_UWP_STORE_PRODUCT_ID", "inherited-invalid")
+        .env("WINE_APPX_LAUNCH_MODE", "inherited-invalid")
+        .env("WINE_APPX_LAUNCH_PACKAGE", "Other.Package")
+        .env("WINE_APPX_LAUNCH_ROOT", "wrong")
+        .env("WINE_APPX_LAUNCH_MANIFEST_SHA256", "stale")
         .env("OUTPUT", &output)
         .env_remove("DBUS_SESSION_BUS_ADDRESS")
         .output()
@@ -99,6 +104,13 @@ fn local_bundle_installs_and_launches_without_credentials() {
     assert!(observed.contains("bin/Test.exe"), "{observed}");
     assert!(observed.contains("test-prefix"), "{observed}");
     assert!(observed.contains("test-framework-path"), "{observed}");
+    let declaration: Vec<_> = observed.lines().skip(4).collect();
+    assert_eq!(declaration[0], "development");
+    assert!(declaration[1].starts_with("Test.App_1.0.0.0_x64__"));
+    assert_eq!(declaration[2], format!("Z:{}", install.join("app").to_str().unwrap().replace('/', "\\")));
+    use sha2::{Digest, Sha256};
+    assert_eq!(declaration[3], format!("{:x}", Sha256::digest(fs::read(install.join("app/AppxManifest.xml")).unwrap())));
+
     assert!(install.join("app/bin/Test.exe").exists());
     let library = install.join("app/bin/library.dll");
     fs::remove_file(&library).unwrap();
@@ -668,7 +680,7 @@ fn oversize_input_and_insufficient_snapshot_space_fail_before_large_writes() {
     let bundle = dir.path().join("oversize.appxbundle");
     let dest = dir.path().join("installed");
     let file = fs::File::create(&bundle).unwrap();
-    file.set_len(16 * 1024 * 1024 * 1024 + 1).unwrap();
+    file.set_len(256 * 1024 * 1024 * 1024 + 1).unwrap();
     let result = Command::new(env!("CARGO_BIN_EXE_xodus-cli"))
         .arg("install-bundle")
         .arg(&bundle)
@@ -683,8 +695,8 @@ fn oversize_input_and_insufficient_snapshot_space_fail_before_large_writes() {
     // /dev/shm is a separate, small tmpfs on Linux. Sparse input allocates no
     // game-sized payload; the space check must fail before its owned copy.
     if let Ok(small) = tempfile::tempdir_in("/dev/shm") {
-        if fs2::available_space(small.path()).unwrap() < 16 * 1024 * 1024 * 1024 {
-            file.set_len(16 * 1024 * 1024 * 1024).unwrap();
+        if fs2::available_space(small.path()).unwrap() < 56_649_262_951 {
+            file.set_len(56_649_262_951).unwrap();
             let dest = small.path().join("installed");
             let result = Command::new(env!("CARGO_BIN_EXE_xodus-cli"))
                 .arg("install-bundle")

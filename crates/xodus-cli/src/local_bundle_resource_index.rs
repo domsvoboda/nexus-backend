@@ -1,4 +1,4 @@
-//! Support gate for the bounded PRI v2 string-map reader in the companion Wine.
+//! Support gate for the bounded PRI v2 reader in the companion Wine.
 //! Package signature/block-map validation remains the SDK's responsibility.
 use super::*;
 use std::collections::BTreeSet;
@@ -185,7 +185,7 @@ fn validate_decisions(decisions: View<'_>) -> Result<usize> {
                 .parse::<u16>()
                 .is_ok_and(|size| (1..=1024).contains(&size)),
             5 => value.eq_ignore_ascii_case("LTR"),
-            7 => value.eq_ignore_ascii_case("UNPLATED"),
+            7 => ["UNPLATED", "LIGHTUNPLATED"].iter().any(|form| value.eq_ignore_ascii_case(form)),
             8 => ["DX9", "DX10", "DX11"]
                 .iter()
                 .any(|level| value.eq_ignore_ascii_case(level)),
@@ -199,15 +199,7 @@ fn validate_decisions(decisions: View<'_>) -> Result<usize> {
     Ok(count)
 }
 
-pub(super) fn validate(bytes: &[u8]) -> Result<()> {
-    validate_inner(bytes, false).map(|_| ())
-}
-
-pub(super) fn validate_application(bytes: &[u8]) -> Result<BTreeSet<String>> {
-    validate_inner(bytes, true)
-}
-
-fn validate_inner(bytes: &[u8], application_payloads: bool) -> Result<BTreeSet<String>> {
+pub(super) fn validate(bytes: &[u8]) -> Result<BTreeSet<String>> {
     let file = View(bytes);
     if file.bytes(0, 8)? != b"mrm_pri2" {
         return Err(INVALID.into());
@@ -252,15 +244,26 @@ fn validate_inner(bytes: &[u8], application_payloads: bool) -> Result<BTreeSet<S
                 return Err(INVALID.into());
             }
         }
+        let mut populated = false;
         for j in 0..items {
             let decision = section.word(items_start + j * 4)?;
             let candidate = section.word(items_start + j * 4 + 2)?;
-            if decision >= decision_count
-                || decisions.word(12 + decision * 4 + 2)? == 0
-                || candidate + decisions.word(12 + decision * 4 + 2)? > candidates
-            {
+            if decision >= decision_count {
                 return Err(INVALID.into());
             }
+            let count = decisions.word(12 + decision * 4 + 2)?;
+            // Sparse maps use the canonical empty decision/offset pair for
+            // absent values. The runtime returns not-found for these slots.
+            if count == 0 && decision == 0 && candidate == 0 {
+                continue;
+            }
+            if count == 0 || candidate + count > candidates {
+                return Err(INVALID.into());
+            }
+            populated = true;
+        }
+        if !populated {
+            return Err(INVALID.into());
         }
         for j in 0..candidates {
             let candidate = candidates_start + j * 8;
@@ -292,8 +295,8 @@ fn validate_inner(bytes: &[u8], application_payloads: bool) -> Result<BTreeSet<S
                 4 => {
                     std::str::from_utf8(value)?;
                 }
-                2 if application_payloads => {}
-                5 if application_payloads => {
+                2 => {}
+                5 => {
                     let value = value.strip_suffix(&[0]).ok_or(INVALID)?;
                     let value = std::str::from_utf8(value)?;
                     if value.encode_utf16().count() > 32767

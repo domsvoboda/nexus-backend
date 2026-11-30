@@ -302,7 +302,7 @@ fn content_failure(error: LicenseContentError) -> OnlineFailure {
     }
 }
 
-async fn fetch_online(
+pub(crate) async fn fetch_online(
     client: &reqwest::Client,
     tokens: &TokenManager,
     user: &User,

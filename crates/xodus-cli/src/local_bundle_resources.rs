@@ -193,52 +193,18 @@ fn declarations(bundle: &Elements, app: &Installed) -> Result<Vec<InstalledResou
 
 pub(super) fn prepare(
     bundle: &Elements,
-    outer: &mut ZipArchive<File>,
     stage: &Path,
-    work: &Path,
     app: &Installed,
-    control: &Cancellation,
+    mut layout: impl FnMut(&str, &Path) -> Result<(PreparedLayout, String)>,
 ) -> Result<Vec<InstalledResource>> {
     let mut result = declarations(bundle, app)?;
     for resource in &mut result {
-        let payload = copy_member(outer, &resource.member, work, control)?;
-        resource.source_sha256 = hash_file_controlled(payload.path(), control)?;
-        let mut archive = ZipArchive::new(payload.reopen()?)?;
-        let size = validate_archive(&mut archive, control)?;
-        validate_manifest(
-            &read_entry(&mut archive, "AppxManifest.xml", MAX_MANIFEST)?,
-            resource,
-            app,
-        )?;
-        validate_pri(&read_entry(
-            &mut archive,
-            "resources.pri",
-            64 * 1024 * 1024,
-        )?)?;
-        require_space(stage, size)?;
-        let root = stage.join(&resource.layout);
-        fs::create_dir_all(&root)?;
-        for i in 0..archive.len() {
-            let mut entry = archive.by_index(i)?;
-            let relative = archive_path(entry.name().trim_end_matches('/'))?;
-            let dest = root.join(&relative);
-            if entry.is_dir() {
-                fs::create_dir_all(dest)?;
-                continue;
-            }
-            fs::create_dir_all(dest.parent().ok_or("invalid resource path")?)?;
-            let mut file = File::options().write(true).create_new(true).open(&dest)?;
-            let expected = entry.size();
-            if control.copy(&mut (&mut entry).take(expected + 1), &mut file)? != expected {
-                return Err("resource payload size mismatch".into());
-            }
-            file.flush()?;
-            resource.files.push(InstalledFile {
-                path: relative.to_string_lossy().into_owned(),
-                size: expected,
-                sha256: hash_file_controlled(&dest, control)?,
-            });
-        }
+        let (prepared, hash) = layout(&resource.member, &stage.join(&resource.layout))?;
+        resource.source_sha256 = hash;
+        validate_manifest(&prepared.read("AppxManifest.xml", MAX_MANIFEST)?, resource, app)?;
+        let pri = prepared.read("resources.pri", 64 * 1024 * 1024)?;
+        validate_file_resource_inventory(&prepared.files, &prepared.root, &pri)?;
+        resource.files = prepared.files;
     }
     Ok(result)
 }
@@ -307,7 +273,7 @@ pub(super) fn configure_run(state: &Installed, base: &Path, command: &mut Comman
         if fs::metadata(&pri)?.len() > 64 * 1024 * 1024 {
             return Err("resource index exceeds limit".into());
         }
-        validate_pri(&fs::read(pri)?)?;
+        validate_file_resource_inventory(&resource.files, &root, &fs::read(pri)?)?;
         validate_manifest(
             &read_manifest(&root.join("AppxManifest.xml"))?,
             resource,
@@ -331,13 +297,8 @@ pub(super) fn configure_run(state: &Installed, base: &Path, command: &mut Comman
 
 #[path = "local_bundle_resource_index.rs"]
 mod index;
-pub(super) fn validate_pri(bytes: &[u8]) -> Result<()> {
-    index::validate(bytes)
-}
-
-pub(super) fn validate_application_pri(archive: &mut ZipArchive<File>) -> Result<()> {
-    index::validate_application(&read_entry(archive, "resources.pri", 64 * 1024 * 1024)?)
-        .map(|_| ())
+pub(super) fn validate_application_pri_bytes(bytes: &[u8]) -> Result<()> {
+    index::validate(bytes).map(|_| ())
 }
 
 fn validate_application_file_resources(state: &Installed, root: &Path) -> Result<()> {
@@ -358,16 +319,20 @@ fn validate_application_file_resources(state: &Installed, root: &Path) -> Result
     if bytes.len() > 64 * 1024 * 1024 {
         return Err("resource index exceeds size limit".into());
     }
-    let references = index::validate_application(&bytes)?;
+    validate_file_resource_inventory(&state.files, root, &bytes)
+}
+
+fn validate_file_resource_inventory(files: &[InstalledFile], root: &Path, bytes: &[u8]) -> Result<()> {
+    let references = index::validate(bytes)?;
     if references.is_empty() {
         return Ok(());
     }
-    // Keep the complete application payload closed over its verified inventory.
+    // Keep each package payload closed over its own verified inventory.
     // Rust and Wine use different Unicode casing and DOS alias rules; deciding
     // which extra files might satisfy a PRI reference cannot rely on host folds.
     // Walk all directories without following symlinks. Empty directories are
     // harmless, but no extra file or link may supply an unshipped index value.
-    let owned: HashSet<_> = state.files.iter().map(|file| file.path.as_str()).collect();
+    let owned: HashSet<_> = files.iter().map(|file| file.path.as_str()).collect();
     let mut pending = vec![root.to_owned()];
     let mut visited = 0;
     while let Some(directory) = pending.pop() {
@@ -384,7 +349,7 @@ fn validate_application_file_resources(state: &Installed, root: &Path) -> Result
                 pending.push(path);
             } else if !kind.is_file() || !relative.to_str().is_some_and(|name| owned.contains(name))
             {
-                return Err("resource path is not an owned application file".into());
+                return Err("resource path is not an owned package file".into());
             }
         }
     }
