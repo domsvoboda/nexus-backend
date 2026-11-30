@@ -11,6 +11,7 @@ use xodus::tokens::TokenManager;
 
 mod connection;
 mod account_metadata;
+mod session_broker;
 mod simple_context;
 mod store_license;
 mod store_updates;
@@ -42,6 +43,13 @@ async fn main() {
         registry.init();
     }
 
+    let session_policy = match session_broker::Policy::from_environment() {
+        Ok(policy) => policy,
+        Err(()) => {
+            eprintln!("NEXUS_SESSION_ERROR_V1 invalid-policy");
+            std::process::exit(1);
+        }
+    };
     // Explicit provider selection, captured BEFORE any global keychain init. The
     // service takes no CLI arguments: its parent passes the captured selection
     // through these inherited variables, so a portable selection never touches the
@@ -79,7 +87,8 @@ async fn main() {
     };
 
     let runtime_dir = utils::get_runtime_dir();
-    let context = simple_context::SimpleContext::new(device_token, tokens);
+    let mut context = simple_context::SimpleContext::new(device_token, tokens);
+    context.sessions = Arc::new(session_broker::Broker::new(session_policy));
     let cancellation = CancellationToken::new();
     let socket_path = format!("{runtime_dir}/xodus.sock");
     let trigger = cancellation.clone();

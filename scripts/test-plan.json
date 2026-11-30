@@ -179,5 +179,10 @@
   [
     "-p",
     "xodus-dlc-projection-host"
+  ],
+  [
+    "-p",
+    "xodus-service",
+    "session_broker"
   ]
 ]

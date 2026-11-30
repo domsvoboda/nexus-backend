@@ -12,6 +12,7 @@ pub struct SimpleContext {
     pub client: reqwest::Client,
     pub device_token: Option<LegacyToken>,
     tokens: Arc<TokenManager>,
+    pub sessions: Arc<crate::session_broker::Broker>,
 }
 
 impl SimpleContext {
@@ -22,6 +23,7 @@ impl SimpleContext {
             client,
             device_token: Some(device_token),
             tokens,
+            sessions: Arc::new(crate::session_broker::Broker::new(Default::default())),
         }
     }
 
@@ -33,7 +35,7 @@ impl SimpleContext {
 fn service_client(timeout: Duration) -> reqwest::Client {
     reqwest::ClientBuilder::new()
         .user_agent(format!("xodus-service/{}", env!("CARGO_PKG_VERSION")))
-        .connection_verbose(true)
+        .connection_verbose(false)
         .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(timeout)
         .build()

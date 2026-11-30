@@ -40,6 +40,7 @@ pub async fn parse_message(
 ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
     match message_type {
         XodusMessageType::Ping => Ok(buffer),
+        XodusMessageType::SessionBrokerRequest => Ok(crate::session_broker::handle(context, &buffer).await),
         XodusMessageType::StorePackageUpdatesRequest => {
             let result = crate::store_updates::handle(context, &buffer).await;
             Ok(quick_xml::se::to_string(&result)?.into_bytes())

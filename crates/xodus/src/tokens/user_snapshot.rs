@@ -26,6 +26,18 @@ impl UserTokenSnapshot {
     pub fn stored_user(&self) -> Option<&User> {
         self.credentials.user.as_ref()
     }
+    /// Broker-owned pseudonymous identity derived from authenticated MSA metadata.
+    /// This is neither an Xbox XUID nor Microsoft's WebAccount.Id.
+    pub fn broker_account_id(&self) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        let puid = &self.user()?.puid;
+        if puid.len() != 16 || !puid.bytes().all(|b| b.is_ascii_hexdigit())
+            || puid.bytes().all(|b| b == b'0') { return None; }
+        let mut hash = Sha256::new();
+        hash.update(b"nexus-session-msa-v1\0https://xsts.auth.xboxlive.com\0");
+        hash.update(puid.to_ascii_lowercase().as_bytes());
+        Some(format!("nexus-msa:{}", hash.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>()))
+    }
     pub fn role(&self) -> AccountRole {
         self.requested
     }

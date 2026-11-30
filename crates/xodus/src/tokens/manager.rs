@@ -119,6 +119,15 @@ impl TokenManager {
         Ok(serde_json::from_slice(&bytes)?)
     }
 
+    /// Opaque identity fingerprint for broker bindings. Token renewal does not
+    /// change it; registration replacement does. Never publish or log this value.
+    pub fn device_identity_binding(&self) -> Result<String, TokenStoreError> {
+        use sha2::{Digest, Sha256};
+        let _guard = self.persistent_update()?;
+        let bytes = self.persistent.get(keys::DEV_LICENSE)?.ok_or(TokenStoreError::NotFound)?;
+        let _: Device = serde_json::from_slice(&bytes)?;
+        Ok(Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect())
+    }
     pub fn save_device_license(&self, device: &Device) -> Result<(), TokenStoreError> {
         let _update = self.persistent_update()?;
         Self::write_verified(
