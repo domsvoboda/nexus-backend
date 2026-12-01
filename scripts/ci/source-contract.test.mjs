@@ -64,7 +64,7 @@ test('only an explicit main dispatch builds candidates; source pushes run checks
 });
 
 test('the native version and both executable package versions agree', () => {
-  assert.equal(config.version,'0.2.17');
+  assert.equal(config.version,'0.2.18');
   assert.deepEqual({credentialFormat,minimumLauncher,sdkBaseVersion,accountStatus},{credentialFormat:'nexus-portable-v1',minimumLauncher:'0.5.1',sdkBaseVersion:'0.2.15',accountStatus:'read-only-stdio-v1'});
   for (const name of ['xodus-cli','xodus-service']) {
     const expected=`name = "${name}"\nversion = "${config.version}"`;
@@ -75,7 +75,7 @@ test('the native version and both executable package versions agree', () => {
 
 test('Nexus distribution ties filenames, tag, title, portable fields and arch to one checked config', () => {
   const dist=backendDistribution(config);
-  assert.deepEqual(dist,{nexus:true,tag:'nexus-backend-v0.2.17',title:'Nexus Backend 0.2.17',packagePrefix:'nexus-backend',authUi:'external-stdio-v1',
+  assert.deepEqual(dist,{nexus:true,tag:'nexus-backend-v0.2.18',title:'Nexus Backend 0.2.18',packagePrefix:'nexus-backend',authUi:'external-stdio-v1',
     accountFields:{credentialFormat,minimumLauncher,sdkBaseVersion,accountStatus},architectures:{x64:'x86_64'},cargoFeatures:['--no-default-features']});
   assert.deepEqual(backendBuildMatrix(config),{include:[{suffix:'x86_64',runner:'ubuntu-22.04'}]});
   assert.deepEqual(backendBuildMatrix(legacy),{include:[{suffix:'x86_64',runner:'ubuntu-22.04'},{suffix:'aarch64',runner:'ubuntu-22.04-arm'}]});
@@ -88,11 +88,11 @@ test('Nexus distribution ties filenames, tag, title, portable fields and arch to
   const commit='a'.repeat(40),hash='b'.repeat(64);
   const metadata={schema:2,sourceRepository:config.repository,version:config.version,commit,recipeSha256:hash,
     compatibility:config.compatibility,authUi:dist.authUi,...dist.accountFields,platform:'linux',arch:'x64',glibc:'glibc 2.35',
-    archive:'nexus-backend-0.2.17-linux-x86_64.tar.xz',archiveSha512:'c'.repeat(128),
+    archive:'nexus-backend-0.2.18-linux-x86_64.tar.xz',archiveSha512:'c'.repeat(128),
     files:Object.fromEntries(['LICENSE','xodus-cli','xodus-service'].map(name=>[name,'d'.repeat(64)]))};
   const name=metadata.archive.replace('.tar.xz','.manifest.json');
   validateBackendProvenance(metadata,name,config,commit,hash);
-  for(const patch of [{archive:'xodus-nexus-backend-0.2.17-linux-x86_64.tar.xz'},{authUi:'electron'},{credentialFormat:undefined},{minimumLauncher:'0.4.1'},
+  for(const patch of [{archive:'xodus-nexus-backend-0.2.18-linux-x86_64.tar.xz'},{authUi:'electron'},{credentialFormat:undefined},{minimumLauncher:'0.4.1'},
     {sdkBaseVersion:'0.2.17'},{accountStatus:undefined},{arch:'arm64'},{glibc:'glibc 2.39'}])
     assert.throws(()=>validateBackendProvenance({...metadata,...patch},name,config,commit,hash));
 });
