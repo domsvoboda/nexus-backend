@@ -31,6 +31,9 @@ rustix = "1.1.4"
 ctrlc = "3.5.2"
 nix = "0.31.3"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+xodus-dlc-projection-host = { path = "../xodus-dlc-projection-host" }
+
 [features]
 default = ["native-webview", "linux-keyring"]
 native-webview = ["dep:tao", "dep:wry"]

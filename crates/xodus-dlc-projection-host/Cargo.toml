@@ -1,0 +1,24 @@
+[package]
+name = "xodus-dlc-projection-host"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+description = "Standalone read-only FUSE projection host for licensed Nexus DLC content"
+license = "GPL-3.0-only"
+
+[lib]
+name = "xodus_dlc_projection_host"
+path = "src/lib.rs"
+
+[[bin]]
+name = "xodus-dlc-mount"
+path = "src/main.rs"
+
+# FUSE is provided by the pure-Rust mount implementation of fuser 0.18 (no libfuse at
+# build time). fuser locates fusermount3 through FUSERMOUNT_PATH, which the launcher
+# integration supplies as a vetted absolute path because the helper runs with a
+# deliberately empty PATH.
+[dependencies]
+fuser = "0.18"
+libc = "0.2"
