@@ -7684,7 +7684,7 @@ dependencies = [
 
 [[package]]
 name = "xodus-cli"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -7733,7 +7733,7 @@ dependencies = [
 
 [[package]]
 name = "xodus-service"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "base64 0.23.1",
  "chrono",
