@@ -38,6 +38,18 @@
       "approvedBy": "domsvoboda",
       "realGameTest": false,
       "evidence": "Explicit maintainer authorization on 2026-11-29 for the distinct Nexus Backend 0.2.17 native stable release, GPL-3.0 for the two owned provider crates and repository immutability, without changing the Electron channel. Both reviewed integration PRs passed source checks. The explicit main Actions run built and tested the Linux x86_64 pair on Ubuntu 22.04. Independently verified the original six candidate files, source and binary SHA-512 checksums, exact CLI and service SHA-256, native manifest contracts and ELF x86_64/glibc symbol floor. The exact candidate CLI reported a ready portable provider and no saved account without writing any files in an isolated network-disabled HOME. No real account, game launch, or live profile was used. Promote these exact original bytes only, immutable and not Latest."
+    },
+    {
+      "kind": "backend",
+      "repository": "domsvoboda/nexus-backend",
+      "runId": "46738690381",
+      "commit": "0cab857c45edc76c4c52f07c898a97888d9de0c6",
+      "manifestSha256": "d7fffe046931fed01cd1648ad2d4caa6e91c714cf5a533e38fd5f3628ed86553",
+      "notesSha256": "a5691c4c23f8a8673d157d4b014451615463aaed65c9937689bd245faa19cb33",
+      "approved": true,
+      "approvedBy": "domsvoboda",
+      "realGameTest": false,
+      "evidence": "Explicit maintainer approval on 2026-12-01 to publish Nexus Backend 0.2.18 for Nexus Launcher 0.6.0 only. The successful explicit main workflow built the Linux x86_64 package on Ubuntu 22.04 and passed 42 native test groups with no failures. Verified the original candidate files, binary and source SHA-512 checksums, recipe and source provenance, all packed members and the ELF x86_64 target. Both the package manifest and the digest-bound notes require the native launcher 0.6.0. No real account, game or installed profile was used. Publish only these exact bytes as the immutable Nexus tag, not Latest; leave the Electron channel and backend 0.2.16 unchanged."
     }
   ]
 }
