@@ -11,7 +11,7 @@
   "compatibility": "linux-run-v25",
   "authUi": "external-stdio-v1",
   "credentialFormat": "nexus-portable-v1",
-  "minimumLauncher": "0.5.1",
+  "minimumLauncher": "0.6.0",
   "sdkBaseVersion": "0.2.15",
   "accountStatus": "read-only-stdio-v1"
 }
