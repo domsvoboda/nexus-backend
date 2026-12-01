@@ -201,6 +201,9 @@ pub(crate) struct PublishedView {
     pub(crate) name: String,
     /// Absolute path of the view.
     pub(crate) path: PathBuf,
+    // Pin the original inode even if the game unlinks the directory. Otherwise
+    // a replacement can immediately reuse its device/inode identity.
+    anchor: OwnedFd,
     dev: u64,
     ino: u64,
 }
@@ -212,32 +215,23 @@ pub(crate) fn publish(
     assets: &[(String, Arc<PinnedFile>)],
 ) -> Result<PublishedView> {
     let name = format!("{VIEW_PREFIX}{nonce}");
-    let (view_fd, identity) = workspace.create_and_open(&name, 0o700)?;
+    let (anchor, (dev, ino)) = workspace.create_and_open(&name, 0o700)?;
+    let view = PublishedView {
+        path: workspace.path().join(&name),
+        name,
+        anchor,
+        dev,
+        ino,
+    };
 
     for (dst, _pinned) in assets {
-        if let Err(err) = publish_one(view_fd.as_raw_fd(), dst, nonce) {
-            // Roll back the partially published view; the caller reports a fallback.
-            drop(view_fd);
-            let view = PublishedView {
-                name: name.clone(),
-                path: workspace.path().join(&name),
-                dev: identity.0,
-                ino: identity.1,
-            };
+        if let Err(err) = publish_one(view.anchor.as_raw_fd(), dst, nonce) {
+            // The anchor protects the directory identity during rollback too.
             let _ = view.remove(workspace);
             return Err(fallback_io(format!("publish view entry `{dst}`"), err));
         }
     }
-
-    let st = sys::fstat(view_fd.as_raw_fd()).map_err(|err| fallback_io("stat view", err))?;
-    let (dev, ino) = sys::dev_ino(&st);
-    let path = workspace.path().join(&name);
-    Ok(PublishedView {
-        name,
-        path,
-        dev,
-        ino,
-    })
+    Ok(view)
 }
 
 fn publish_one(view_fd: RawFd, dst: &str, nonce: &str) -> io::Result<()> {
@@ -477,9 +471,13 @@ mod tests {
         std::fs::create_dir(&view.path).unwrap();
         std::fs::write(view.path.join("keep.txt"), b"keep me").unwrap();
 
+        let original = sys::fstat(view.anchor.as_raw_fd()).unwrap();
+        assert_eq!(original.st_nlink, 0, "anchor must retain the unlinked inode");
+        let replacement = workspace.open_child(&view.name).unwrap();
+        let replacement = sys::fstat(replacement.as_raw_fd()).unwrap();
+        assert_ne!(sys::dev_ino(&original), sys::dev_ino(&replacement));
         view.remove(&workspace).unwrap();
-        assert!(view.path.exists(), "replaced directory must not be deleted");
-        assert!(view.path.join("keep.txt").exists());
+        assert_eq!(std::fs::read(view.path.join("keep.txt")).unwrap(), b"keep me");
     }
 
     #[test]
