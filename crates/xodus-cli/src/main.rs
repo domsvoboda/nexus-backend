@@ -7,6 +7,8 @@ use tracing_subscriber::util::SubscriberInitExt;
 use xodus::tokens::TokenManager;
 
 mod commands;
+#[cfg(target_os = "linux")]
+mod dlc_view_launch;
 mod license;
 mod license_cache;
 mod installation_state;
@@ -294,8 +296,14 @@ fn portable_profile_base() -> std::path::PathBuf {
     }
 }
 
+fn main() -> ExitCode {
+    #[cfg(target_os = "linux")]
+    if let Some(code) = dlc_view_launch::dispatch() { return code; }
+    run_main()
+}
+
 #[tokio::main]
-async fn main() -> ExitCode {
+async fn run_main() -> ExitCode {
     let filter = tracing_subscriber::EnvFilter::from_env("XODUS_LOG");
     let registry =
         tracing_subscriber::registry().with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr).with_filter(filter));

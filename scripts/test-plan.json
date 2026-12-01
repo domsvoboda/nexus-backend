@@ -154,5 +154,9 @@
     "-p",
     "msixvc",
     "package_metadata"
+  ],
+  [
+    "-p",
+    "xodus-dlc-projection-host"
   ]
 ]

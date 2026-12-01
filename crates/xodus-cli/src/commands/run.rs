@@ -1083,6 +1083,8 @@ pub async fn run(
         .env("WINE_DLL_FILE_MAP", env_value)
         .env("WINE_EXE_FILE_MAP", exe_env_value);
     command.env_remove(MOUNT_WORKSPACE_ENV);
+    #[cfg(target_os = "linux")]
+    command.env_remove(crate::dlc_view_launch::PORT_ENV).env_remove(crate::dlc_view_launch::KEY_ENV);
     // Propagate (or explicitly clear) the credential-provider selection.
     match provider {
         Some(captured) => captured.apply_to(command.as_std_mut()),
@@ -1130,6 +1132,14 @@ pub async fn run(
         }
     }
 
+    #[cfg(target_os = "linux")]
+    let dlc_view_host = if let Some(view) = mount_workspace.as_ref().and_then(|ws| ws.view.as_ref()) {
+        crate::dlc_view_launch::DlcViewHost::start(view.path(), |command| view.inherit_into(command)).await
+            .inspect_err(|err| eprintln!("DLC projection unavailable, using private copies: {}", err.kind()))
+            .ok().flatten()
+    } else { None };
+    #[cfg(target_os = "linux")]
+    if let Some(host) = &dlc_view_host { host.apply(&mut command); }
     let spawned = command.spawn();
     drop(command); // Release parent copies retained by pre_exec closures.
     let mut wn = match spawned {
@@ -1137,6 +1147,8 @@ pub async fn run(
         Err(err) => {
             eprintln!("failed to start Wine: {}", err);
             let _ = std::fs::remove_file(&stub_path);
+            #[cfg(target_os = "linux")]
+            if let Some(host) = dlc_view_host { host.stop().await; }
             drop(mount_workspace);
             drop(launch_mirror);
             cleanup().await;
@@ -1156,6 +1168,8 @@ pub async fn run(
     let status = wn.wait().await.unwrap();
 
     let _ = std::fs::remove_file(&stub_path);
+    #[cfg(target_os = "linux")]
+    if let Some(host) = dlc_view_host { host.stop().await; }
     drop(mount_workspace);
     drop(launch_mirror);
     cleanup().await;
