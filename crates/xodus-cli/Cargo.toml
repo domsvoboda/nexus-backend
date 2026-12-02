@@ -35,6 +35,9 @@ nix = "0.31.3"
 [target.'cfg(target_os = "linux")'.dependencies]
 xodus-dlc-projection-host = { path = "../xodus-dlc-projection-host" }
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
 [features]
 default = ["native-webview", "linux-keyring"]
 msixvc2-stage = ["msixvc/msixvc2-stage", "dep:zeroize"]

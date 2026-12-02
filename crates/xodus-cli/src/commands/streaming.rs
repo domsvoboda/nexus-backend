@@ -370,7 +370,9 @@ where
         eprintln!("Cannot start this download: {error}");
         return ExitCode::FAILURE;
     }
-    let reader = match crate::msixvc2_metadata::inspect_input(reader, l).await {
+    use crate::msixvc2_metadata::ReadTiming;
+    let timing = if url.starts_with("file://") { ReadTiming::LocalFile } else { ReadTiming::HttpRange };
+    let reader = match crate::msixvc2_metadata::inspect_input(reader, l, timing).await {
         Ok(crate::msixvc2_metadata::Input::Legacy(reader)) => reader,
         Ok(crate::msixvc2_metadata::Input::Msixvc2 { metadata: descriptor, snapshot: _snapshot }) => {
             #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]

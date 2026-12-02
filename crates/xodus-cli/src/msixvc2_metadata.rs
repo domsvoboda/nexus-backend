@@ -57,19 +57,37 @@ pub(crate) enum Input<R> {
     },
 }
 
-async fn read_metadata(reader: &mut (impl AsyncRead + Unpin), bytes: &mut [u8]) -> io::Result<()> {
-    tokio::time::timeout(Duration::from_secs(30), reader.read_exact(bytes))
-        .await
-        .map_err(|_| io::Error::other(TransferError::new("transfer-idle-timeout", 0)))??;
+#[derive(Clone, Copy)]
+pub(crate) enum ReadTiming {
+    LocalFile,
+    HttpRange,
+}
+
+async fn read_metadata(
+    reader: &mut (impl AsyncRead + Unpin),
+    bytes: &mut [u8],
+    timing: ReadTiming,
+) -> io::Result<()> {
+    match timing {
+        ReadTiming::LocalFile => {
+            tokio::time::timeout(Duration::from_secs(30), reader.read_exact(bytes))
+                .await
+                .map_err(|_| io::Error::other(TransferError::new("transfer-idle-timeout", 0)))??
+        }
+        // HttpRead already bounds network idle and recovery, separately from
+        // deliberate bandwidth pacing. Do not start a second aggregate timer.
+        ReadTiming::HttpRange => reader.read_exact(bytes).await?,
+    };
     Ok(())
 }
 
 pub(crate) async fn inspect_input<R: AsyncRead + Unpin>(
     mut reader: R,
     len: u64,
+    timing: ReadTiming,
 ) -> io::Result<Input<R>> {
     let mut prefix = vec![0; len.min(4) as usize];
-    read_metadata(&mut reader, &mut prefix).await?;
+    read_metadata(&mut reader, &mut prefix, timing).await?;
     if prefix != MAGIC {
         return Ok(Input::Legacy(Cursor::new(prefix).chain(reader)));
     }
@@ -78,7 +96,7 @@ pub(crate) async fn inspect_input<R: AsyncRead + Unpin>(
     // override genuine XVD magic at offset 512.
     let legacy_header_len = len.min(520) as usize;
     prefix.resize(legacy_header_len, 0);
-    read_metadata(&mut reader, &mut prefix[4..]).await?;
+    read_metadata(&mut reader, &mut prefix[4..], timing).await?;
     if prefix.get(512..520) == Some(b"msft-xvd") {
         return Ok(Input::Legacy(Cursor::new(prefix).chain(reader)));
     }
@@ -91,7 +109,7 @@ pub(crate) async fn inspect_input<R: AsyncRead + Unpin>(
         .try_reserve_exact(len - legacy_header_len)
         .map_err(io::Error::other)?;
     prefix.resize(len, 0);
-    read_metadata(&mut reader, &mut prefix[legacy_header_len..]).await?;
+    read_metadata(&mut reader, &mut prefix[legacy_header_len..], timing).await?;
     tokio::task::spawn_blocking(move || {
         msixvc2::inspect(Cursor::new(&prefix)).map(|metadata| (metadata, prefix))
     })
@@ -111,7 +129,10 @@ mod tests {
         overlap[..4].copy_from_slice(&MAGIC);
         overlap[512..520].copy_from_slice(b"msft-xvd");
         for input in [&b""[..], &b"abc"[..], &b"plain"[..], overlap.as_slice()] {
-            let Input::Legacy(mut reader) = inspect_input(input, input.len() as u64).await.unwrap()
+            let Input::Legacy(mut reader) =
+                inspect_input(input, input.len() as u64, ReadTiming::LocalFile)
+                    .await
+                    .unwrap()
             else {
                 panic!("legacy input was not passed through");
             };
@@ -123,13 +144,59 @@ mod tests {
 
     #[tokio::test]
     async fn truncated_and_oversized_zip_candidates_do_not_fall_back_to_xvd() {
-        assert!(inspect_input(&MAGIC[..], 4).await.is_err());
+        assert!(
+            inspect_input(&MAGIC[..], 4, ReadTiming::LocalFile)
+                .await
+                .is_err()
+        );
         let mut header = [0; 520];
         header[..4].copy_from_slice(&MAGIC);
-        let error = inspect_input(&header[..], MAX_DESCRIPTOR_BYTES + 1)
+        let error = inspect_input(&header[..], MAX_DESCRIPTOR_BYTES + 1, ReadTiming::LocalFile)
             .await
             .err()
             .unwrap();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn capped_http_descriptor_reads_past_thirty_seconds() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::time::{Instant, sleep};
+
+        // The size of the real retail Morrowind descriptor after the sniff.
+        // Supply segments at an allowed 16 KiB/s without networking or wall-clock delay.
+        const CHUNK: usize = 16 * 1024;
+        let expected = vec![0x5a; 747_028 - 520];
+        let (mut sender, mut reader) = tokio::io::duplex(CHUNK);
+        let source = expected.clone();
+        let writer = tokio::spawn(async move {
+            for chunk in source.chunks(CHUNK) {
+                sleep(Duration::from_secs(1)).await;
+                sender.write_all(chunk).await.unwrap();
+            }
+        });
+        let start = Instant::now();
+        let mut actual = vec![0; expected.len()];
+        read_metadata(&mut reader, &mut actual, ReadTiming::HttpRange)
+            .await
+            .unwrap();
+        writer.await.unwrap();
+        assert_eq!(actual, expected);
+        assert!(start.elapsed() > Duration::from_secs(30));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_local_descriptor_retains_idle_timeout() {
+        let (sender, mut reader) = tokio::io::duplex(16);
+        let error = read_metadata(&mut reader, &mut [0; 4], ReadTiming::LocalFile)
+            .await
+            .unwrap_err();
+        drop(sender);
+        assert!(
+            error
+                .get_ref()
+                .and_then(|err| err.downcast_ref::<TransferError>())
+                .is_some_and(|err| err.stage == "transfer-idle-timeout")
+        );
     }
 }

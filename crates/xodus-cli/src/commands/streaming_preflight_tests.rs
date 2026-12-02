@@ -134,7 +134,9 @@ async fn streaming_msixvc2_preserves_existing_installation_and_xvd_cache() {
     assert!(fixture.is_absolute() && fixture.is_file());
     let mut input = File::open(fixture).await.unwrap();
     let len = input.metadata().await.unwrap().len();
-    let result = crate::msixvc2_metadata::inspect_input(&mut input, len).await.unwrap();
+    let result = crate::msixvc2_metadata::inspect_input(
+        &mut input, len, crate::msixvc2_metadata::ReadTiming::LocalFile,
+    ).await.unwrap();
     let crate::msixvc2_metadata::Input::Msixvc2 { snapshot, .. } = result else {
         panic!("real descriptor was not recognized");
     };
