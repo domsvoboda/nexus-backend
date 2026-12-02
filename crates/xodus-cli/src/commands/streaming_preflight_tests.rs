@@ -109,6 +109,67 @@ async fn streaming_metadata_failure_returns_error_without_panic_or_touching_exis
     }
 }
 
+#[tokio::test]
+async fn streaming_legacy_refuses_msixvc2_stage_before_cache_or_lock() {
+    let root = tempfile::tempdir().unwrap();
+    let meta = root.path().join(msixvc::msixvc2::STAGE_METADATA);
+    std::fs::create_dir(&meta).unwrap();
+    std::fs::write(meta.join("receipt.json"), b"kept").unwrap();
+    let (progress, _) = tokio::sync::mpsc::channel(1);
+    let (_, pause) = tokio::sync::watch::channel(false);
+    let code = run_reader(
+        &reqwest::Client::new(), &TokenManager::with_memory(), root.path().to_string_lossy().into(),
+        false, None, None, &b"legacy prefix"[..], 13, "file://legacy", &progress, pause, None,
+    ).await;
+    assert_eq!(code, ExitCode::FAILURE);
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+    assert_eq!(std::fs::read(meta.join("receipt.json")).unwrap(), b"kept");
+}
+
+#[tokio::test]
+#[ignore = "requires an original publisher MSIXVC2 descriptor at NEXUS_MSIXVC2_FIXTURE"]
+async fn streaming_msixvc2_preserves_existing_installation_and_xvd_cache() {
+    let source = std::env::var("NEXUS_MSIXVC2_FIXTURE").expect("explicit real fixture path");
+    let fixture = std::path::Path::new(&source);
+    assert!(fixture.is_absolute() && fixture.is_file());
+    let mut input = File::open(fixture).await.unwrap();
+    let len = input.metadata().await.unwrap().len();
+    let result = crate::msixvc2_metadata::inspect_input(&mut input, len).await.unwrap();
+    let crate::msixvc2_metadata::Input::Msixvc2 { snapshot, .. } = result else {
+        panic!("real descriptor was not recognized");
+    };
+    assert_eq!(snapshot, std::fs::read(fixture).unwrap());
+
+    let root = tempfile::tempdir().unwrap();
+    let files: [(&str, &[u8]); 4] = [
+        ("Game.exe", b"old main game"),
+        ("save.sav", b"old save"),
+        (".xodus-streaming.msixvc", b"old completed marker"),
+        (".xodus-streaming-tmp.msixvc", b"existing temporary cache"),
+    ];
+    for (name, value) in files {
+        std::fs::write(root.path().join(name), value).unwrap();
+    }
+    let code = run(
+        &reqwest::Client::new(),
+        &TokenManager::with_memory(),
+        format!("file://{source}"),
+        root.path().to_string_lossy().into(),
+        true,
+        Some(1),
+        None,
+        true,
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(code, ExitCode::FAILURE);
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), files.len());
+    for (name, value) in files {
+        assert_eq!(std::fs::read(root.path().join(name)).unwrap(), value);
+    }
+}
+
 #[test]
 fn streaming_update_preserves_uninstalled_optional_archive_placeholders() {
     let root=tempfile::tempdir().unwrap();

@@ -7834,6 +7834,7 @@ dependencies = [
  "xodus",
  "xodus-dlc-projection-host",
  "xodus-portable-provider",
+ "zeroize",
 ]
 
 [[package]]

@@ -96,6 +96,7 @@ struct State {
     paused: bool,
     files: HashMap<usize, (u64, u64)>,
     traffic: Option<(u64,u64)>,
+    msixvc2_logical_bytes: Option<u64>,
 }
 
 impl State {
@@ -137,9 +138,30 @@ impl State {
                 };
                 return true;
             }
-            ProgressEvent::Paused { paused } => {
-                self.paused = paused;
+            #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
+            ProgressEvent::Msixvc2Plan { total, logical } => {
+                self.phase = "downloading";
+                self.total = Some(total);
+                self.completed = 0;
+                self.paused = false;
+                self.msixvc2_logical_bytes = Some(logical);
                 return true;
+            }
+            #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
+            ProgressEvent::Msixvc2Received(bytes) => {
+                self.completed = self.completed.saturating_add(bytes).min(self.total.unwrap_or(0));
+                self.traffic = Some((self.completed, 0));
+            }
+            #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
+            ProgressEvent::Msixvc2Writing => {
+                self.phase = "finalizing";
+                return true;
+            }
+            ProgressEvent::Paused { paused } => {
+                if self.msixvc2_logical_bytes.is_none() {
+                    self.paused = paused;
+                    return true;
+                }
             }
             ProgressEvent::Completed { success } => {
                 self.phase = if success { "complete" } else { "failed" };
@@ -153,12 +175,20 @@ impl State {
         let mut value=serde_json::json!({
             "schema": 1, "event": "progress", "sequence": sequence,
             "phase": self.phase, "paused": self.paused,
-            "canPause": self.phase == "downloading",
+            "canPause": self.phase == "downloading" && self.msixvc2_logical_bytes.is_none(),
             "completedBytes": self.completed, "totalBytes": self.total,
             "bytesPerSecond": rate,
         });
+        if let Some(bytes) = self.msixvc2_logical_bytes {
+            value["installFormat"] = "MSIXVC2".into();
+            value["launchAvailable"] = false.into();
+            value["declaredLogicalBytes"] = bytes.into();
+        }
         if let Some((network,reused))=self.traffic {
-            value["networkBytes"]=network.into(); value["reusedBytes"]=reused.into();
+            value["networkBytes"]=network.into();
+            if self.msixvc2_logical_bytes.is_none() {
+                value["reusedBytes"]=reused.into();
+            }
         }
         value
     }
@@ -205,6 +235,29 @@ fn emit(state: &State, sequence: u64, rate: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
+    #[test]
+    fn msixvc2_progress_has_only_verified_payload_totals_and_no_launch_or_pause() {
+        let mut state = State::default();
+        assert_eq!(state.record(0, 0).get("installFormat"), None);
+        state.apply(ProgressEvent::Msixvc2Plan { total: 140, logical: 320 });
+        state.apply(ProgressEvent::Paused { paused: true });
+        let planned = state.record(1, 0);
+        assert_eq!(planned["totalBytes"], 140);
+        assert_eq!(planned["declaredLogicalBytes"], 320);
+        assert_eq!(planned["canPause"], false);
+        assert_eq!(planned["paused"], false);
+        state.apply(ProgressEvent::Msixvc2Received(12));
+        state.apply(ProgressEvent::Msixvc2Received(128));
+        state.apply(ProgressEvent::Msixvc2Writing);
+        state.apply(ProgressEvent::Completed { success: true });
+        let complete = state.record(4, 0);
+        assert_eq!(complete["phase"], "complete");
+        assert_eq!(complete["completedBytes"], 140);
+        assert_eq!(complete["installFormat"], "MSIXVC2");
+        assert_eq!(complete["launchAvailable"], false);
+    }
+
     #[test]
     fn streaming_progress_counts_files_once_and_reconciles_coalesced_tail() {
         let mut state = State::default();
