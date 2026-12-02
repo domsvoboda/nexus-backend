@@ -80,6 +80,8 @@ if (!command(cli, ['offline-pc', '--help'], true).includes('--license-cache')) t
 if (!command(cli, ['resolve-package', '--help'], true).includes('--include-dlc')) throw Error('Managed DLC selection capability missing');
 const streamingHelp = command(cli, ['streaming', '--help'], true);
 if (!streamingHelp.includes('Nexus capabilities: update-recovery-v1')) throw Error('Durable update recovery capability missing');
+if (distribution.nexus && !streamingHelp.split(/\r?\n/).includes('Nexus capabilities: msixvc2-fresh-v1'))
+  throw Error('Fresh MSIXVC2 staging capability missing');
 for (const flag of ['--progress-json', '--control-stdin', '--selected-content-id', '--download-limit-kib']) {
   if (!streamingHelp.includes(flag)) throw Error(`Structured download capability missing: ${flag}`);
 }

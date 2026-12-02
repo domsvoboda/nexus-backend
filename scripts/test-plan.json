@@ -5,6 +5,27 @@
   ],
   [
     "-p",
+    "xodus-cli",
+    "--features",
+    "msixvc2-stage",
+    "msixvc2"
+  ],
+  [
+    "-p",
+    "msixvc",
+    "--features",
+    "msixvc2-stage",
+    "--lib",
+    "msixvc2"
+  ],
+  [
+    "-p",
+    "xodus",
+    "--lib",
+    "licensing::splicense::tests"
+  ],
+  [
+    "-p",
     "nexus-portable-credentials"
   ],
   [
