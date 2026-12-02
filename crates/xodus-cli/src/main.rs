@@ -12,6 +12,9 @@ mod dlc_view_launch;
 mod license;
 mod license_cache;
 mod installation_state;
+#[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
+mod msixvc2_install;
+mod msixvc2_metadata;
 mod package;
 mod package_plan;
 mod provider;
@@ -20,6 +23,11 @@ mod webview;
 #[cfg(not(feature = "native-webview"))]
 #[path = "webview_stdio.rs"]
 mod webview;
+
+#[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
+const STREAMING_HELP: &str = "Nexus capabilities: update-recovery-v1\nNexus capabilities: msixvc2-fresh-v1";
+#[cfg(not(all(target_os = "linux", feature = "msixvc2-stage")))]
+const STREAMING_HELP: &str = "Nexus capabilities: update-recovery-v1";
 
 #[derive(Subcommand)]
 enum SubCommand {
@@ -51,6 +59,11 @@ enum SubCommand {
         #[arg(long, help = "Include parent-bound PC Durable packages for managed DLC installation")]
         include_dlc: bool,
     },
+    #[command(about = "Inspect a local MSIXVC2 descriptor without signing in or extracting files")]
+    InspectMsixvc2 { path: std::path::PathBuf },
+    #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
+    #[command(name = "stage-msixvc2", about = "Verify and install MSIXVC2 into a new isolated directory without enabling launch")]
+    StageMsixvc2(msixvc2_install::Options),
     #[command(about = "Download msixvc or xsp files fo given game")]
     Download {
         product: String,
@@ -157,12 +170,15 @@ enum SubCommand {
         player: bool,
     },
     #[command(about = "Download and extract the game through streaming algorithm")]
-    #[command(after_help = "Nexus capabilities: update-recovery-v1")]
+    #[command(after_help = STREAMING_HELP)]
     Streaming {
         source: String,
         destination: String,
         #[arg(long, help = "Content ID explicitly selected from resolve-package for this Store product")]
         selected_content_id: Option<String>,
+        #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
+        #[arg(long, requires_all = ["selected_content_id", "progress_json"], help = "Allow MSIXVC2 only for a newly reserved private Store base installation")]
+        fresh_msixvc2: bool,
         #[arg(
             long,
             help = "Emit Nexus progress protocol v1 as newline-delimited JSON"
@@ -373,6 +389,21 @@ async fn run_main() -> ExitCode {
         webview::enable_stdio();
     }
 
+    if let Some(SubCommand::InspectMsixvc2 { path }) = &args.command {
+        return msixvc2_metadata::inspect_local(path);
+    }
+    // Reject stage reuse before provider/device setup. The internal launch and
+    // streaming guards also cover direct calls to those handlers.
+    #[cfg(unix)]
+    if let Some(SubCommand::Run { source: target, .. }
+        | SubCommand::Extract { destination: target, .. }
+        | SubCommand::Streaming { destination: target, .. }) = &args.command
+        && let Err(error) = installation_state::require_legacy_layout(std::path::Path::new(target))
+    {
+        eprintln!("{error}");
+        return ExitCode::FAILURE;
+    }
+
     // Explicit provider selection happens BEFORE any global keychain init, so a
     // portable selection never touches the system wallet, and a rejected
     // selection never falls back to it.
@@ -404,6 +435,18 @@ async fn run_main() -> ExitCode {
         },
         None => None,
     };
+    #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
+    if let Some(SubCommand::Streaming { fresh_msixvc2: true, destination, source, .. }) = &args.command {
+        if portable.is_none() {
+            eprintln!("MSIXVC2 staging requires an explicitly selected portable Store profile.");
+            return ExitCode::FAILURE;
+        }
+        if destination != "." || source.contains("://") || uuid::Uuid::try_parse(source).is_ok()
+            || msixvc2_install::checked_reservation().is_err() {
+            eprintln!("MSIXVC2 staging requires an empty private reservation and a Store product.");
+            return ExitCode::FAILURE;
+        }
+    }
     if args.provider_status {
         let Some((s, captured)) = portable else {
             eprintln!("NEXUS_CREDENTIAL_ERROR_V1 credential-provider-missing");
@@ -427,6 +470,15 @@ async fn run_main() -> ExitCode {
     if let (Some((selection, captured)), Some(SubCommand::Account { json })) = (&portable, &args.command) {
         // Local observation is not permission to initialize an account or test writes.
         return print_account(*json, xodus_portable_provider::PortableBackend::observed_users(selection, captured.profile_root.clone()));
+    }
+
+    #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
+    if let Some(SubCommand::StageMsixvc2(options)) = &args.command {
+        let Some((selection, captured)) = &portable else {
+            eprintln!("Select an already signed-in portable Store account with --credential-store portable --profile <id>.");
+            return ExitCode::FAILURE;
+        };
+        return msixvc2_install::run(options, selection, captured).await;
     }
 
     // Bound connection setup, not the duration of actual game downloads.
@@ -539,7 +591,9 @@ async fn run_main() -> ExitCode {
         SubCommand::KeyringUnlock { .. } => unreachable!(),
         #[cfg(all(target_os = "linux", feature = "linux-keyring"))]
         SubCommand::KeyringCreate { .. } => unreachable!(),
-        SubCommand::ResolvePackage { .. } => unreachable!(),
+        SubCommand::ResolvePackage { .. } | SubCommand::InspectMsixvc2 { .. } => unreachable!(),
+        #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
+        SubCommand::StageMsixvc2(_) => unreachable!(),
         SubCommand::Download {
             product,
             market,
@@ -599,6 +653,8 @@ async fn run_main() -> ExitCode {
             source,
             destination,
             selected_content_id,
+            #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
+            fresh_msixvc2,
             progress_json,
             control_stdin,
             download_limit_kib,
@@ -607,7 +663,9 @@ async fn run_main() -> ExitCode {
             parallel,
         } => {
             msixvc::bandwidth::set_limit_kib(download_limit_kib);
-            commands::streaming::run(
+            #[cfg(not(all(target_os = "linux", feature = "msixvc2-stage")))]
+            let fresh_msixvc2 = false;
+            commands::streaming::run_with_new_install(
                 &client,
                 &tokens,
                 source,
@@ -618,6 +676,7 @@ async fn run_main() -> ExitCode {
                 progress_json,
                 control_stdin,
                 selected_content_id,
+                fresh_msixvc2,
             )
             .await
         }

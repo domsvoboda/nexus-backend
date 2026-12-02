@@ -13,7 +13,19 @@ pub(crate) fn incomplete(root: &Path) -> io::Result<bool> {
     }
 }
 
+/// A stage marker is an exclusion, not proof of installation or launch readiness.
+pub(crate) fn require_legacy_layout(root: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(root.join(msixvc::msixvc2::STAGE_METADATA)) {
+        Ok(_) => Err(io::Error::other(
+            "This is an MSIXVC2 stage. Legacy launch and updates are unavailable.",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 pub(crate) fn ensure_ready(root: &Path) -> io::Result<()> {
+    require_legacy_layout(root)?;
     if incomplete(root)? {
         return Err(io::Error::other("An update was interrupted. Resume the update before playing."));
     }
@@ -69,6 +81,7 @@ pub(crate) fn begin(root: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn begin_with_placeholders(root: &Path, placeholders: &[String]) -> io::Result<()> {
+    require_legacy_layout(root)?;
     let path = root.join(INCOMPLETE);
     let mut file = match no_follow(OpenOptions::new().write(true).create_new(true).mode(0o600)).open(&path) {
         Ok(mut file) => {
@@ -102,6 +115,7 @@ pub(crate) fn placeholders(root: &Path) -> io::Result<std::collections::HashSet<
 
 /// Publish and sync the new package metadata before allowing any game launch.
 pub(crate) fn finish(root: &Path, cache: &Path, final_path: &Path) -> io::Result<()> {
+    require_legacy_layout(root)?;
     let file = no_follow(OpenOptions::new().read(true)).open(cache)?;
     if !file.metadata()?.is_file() { return Err(io::Error::other("invalid package metadata")); }
     file.sync_all()?;
@@ -134,6 +148,22 @@ mod tests {
         assert!(!incomplete(root.path()).unwrap());
         ensure_ready(root.path()).unwrap();
         assert_eq!(fs::read(&final_path).unwrap(), b"new package");
+    }
+
+    #[test]
+    fn msixvc2_stage_rejects_legacy_launch_and_commit_even_without_the_barrier() {
+        let root = tempfile::tempdir().unwrap();
+        let meta = root.path().join(msixvc::msixvc2::STAGE_METADATA);
+        fs::create_dir(&meta).unwrap();
+        let cache = root.path().join("legacy-cache");
+        let final_path = root.path().join("legacy-final");
+        fs::write(&cache, b"unchanged").unwrap();
+        assert!(!incomplete(root.path()).unwrap());
+        assert!(launch_guard(root.path()).unwrap_err().to_string().contains("MSIXVC2 stage"));
+        assert!(begin(root.path()).is_err());
+        assert!(finish(root.path(), &cache, &final_path).is_err());
+        assert!(!root.path().join(LOCK).exists() && !final_path.exists());
+        assert_eq!(fs::read(&cache).unwrap(), b"unchanged");
     }
 
     #[test]

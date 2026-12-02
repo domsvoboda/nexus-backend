@@ -79,6 +79,7 @@ pub struct SPLicense {
     pub clep_sign_state: Option<Box<ClepSignState>>,
     pub encrypted_device_key: Option<Box<EncryptedDeviceKey>>,
     pub content_keys: HashMap<uuid::Uuid, PackedContentKey>,
+    msixvc2_content_keys: HashMap<[u8; 32], Option<PackedContentKey>>,
     pub keyholder_public_key: Vec<u8>,
     pub keyholder_policies: Vec<u8>,
     pub license_policies: Vec<u8>,
@@ -266,8 +267,7 @@ impl SPLicense {
 
                 while offset < size {
                     let id_len = read_u16(&mut reader)? as usize;
-                    // key_len is always 40
-                    let _key_len = read_u16(&mut reader)? as usize;
+                    let declared_key_len = read_u16(&mut reader)? as usize;
 
                     if id_len < 16 {
                         return Err(SPLicenseDecodeError::InvalidPackedContentKeyIdLength {
@@ -275,11 +275,23 @@ impl SPLicense {
                         });
                     }
 
-                    let key_id = read_uuid(&mut reader)?;
-                    let _unknown = read_vec(&mut reader, id_len - 16)?;
+                    let prefix: [u8; 16] = read_array(&mut reader)?;
+                    let suffix = read_vec(&mut reader, id_len - prefix.len())?;
                     let key = PackedContentKey(read_array(&mut reader)?);
 
-                    self.content_keys.insert(key_id, key);
+                    // Only the explicit 32-byte identifier can authorize MSIXVC2.
+                    // A malformed or repeated full identifier remains unusable.
+                    if suffix.len() == 16 {
+                        let mut full = [0; 32];
+                        full[..16].copy_from_slice(&prefix);
+                        full[16..].copy_from_slice(&suffix);
+                        self.msixvc2_content_keys
+                            .entry(full)
+                            .and_modify(|stored| *stored = None)
+                            .or_insert_with(|| (declared_key_len == key.0.len()).then_some(key));
+                    }
+                    self.content_keys
+                        .insert(uuid::Uuid::from_bytes_le(prefix), key);
                     offset += 4 + id_len + 40;
                 }
             }
@@ -364,6 +376,12 @@ impl SPLicense {
         while let Some(()) = license.merge_tlv(&mut reader)? {}
 
         Ok(license)
+    }
+
+    /// Find a unique MSIXVC2 content key by the exact wire identifier.
+    /// A legacy GUID prefix is never sufficient for this lookup.
+    pub fn msixvc2_content_key(&self, source_id: &[u8; 32]) -> Option<&PackedContentKey> {
+        self.msixvc2_content_keys.get(source_id)?.as_ref()
     }
 
     pub fn parse_base64(string: &str) -> Result<SPLicense, SPLicenseParseError> {
@@ -473,6 +491,75 @@ mod tests {
         buf.extend_from_slice(&[0x01, 0x02, 0x03, 0x04]); // 4-byte header
         buf.extend_from_slice(&0u32.to_le_bytes()); // 4-byte offset
         buf
+    }
+
+    fn append_content_keys(license: &mut Vec<u8>, entries: &[(&[u8], u16, u8)]) {
+        let mut block = Vec::new();
+        for (id, declared_key_len, byte) in entries {
+            block.extend_from_slice(&(id.len() as u16).to_le_bytes());
+            block.extend_from_slice(&declared_key_len.to_le_bytes());
+            block.extend_from_slice(id);
+            block.extend_from_slice(&[*byte; 40]);
+        }
+        license.extend_from_slice(&(BlockId::PackedContentKeys as u32).to_le_bytes());
+        license.extend_from_slice(&(block.len() as u32).to_le_bytes());
+        license.extend_from_slice(&block);
+    }
+
+    #[test]
+    fn msixvc2_uses_all_raw_id_bytes_with_shared_guid_prefix() {
+        let first = [0x12; 32];
+        let mut second = first;
+        second[31] ^= 0x80;
+        let mut unknown = first;
+        unknown[16] ^= 1;
+        let mut data = make_test_header();
+        append_content_keys(&mut data, &[(&first, 40, 1), (&second, 40, 2)]);
+        let parsed = SPLicense::decode(&*data).unwrap();
+        assert_eq!(parsed.msixvc2_content_key(&first).unwrap().0, [1; 40]);
+        assert_eq!(parsed.msixvc2_content_key(&second).unwrap().0, [2; 40]);
+        assert!(parsed.msixvc2_content_key(&unknown).is_none());
+        assert_eq!(parsed.content_keys.len(), 1);
+        let legacy = uuid::Uuid::from_bytes_le(first[..16].try_into().unwrap());
+        assert_eq!(parsed.content_keys[&legacy].0, [2; 40]);
+    }
+
+    #[test]
+    fn msixvc2_rejects_repeated_identifier_across_key_blocks() {
+        let id = [1; 32];
+        let other = [2; 32];
+        let mut data = make_test_header();
+        append_content_keys(&mut data, &[(&id, 40, 1)]);
+        append_content_keys(&mut data, &[(&id, 40, 2), (&other, 40, 3)]);
+        let parsed = SPLicense::decode(&*data).unwrap();
+        assert!(parsed.msixvc2_content_key(&id).is_none());
+        assert_eq!(parsed.msixvc2_content_key(&other).unwrap().0, [3; 40]);
+    }
+
+    #[test]
+    fn msixvc2_does_not_substitute_legacy_or_malformed_key_records() {
+        let mut legacy = [0; 32];
+        legacy[..16].fill(1);
+        let malformed = [2; 32];
+        let long = [3; 33];
+        let mut data = make_test_header();
+        append_content_keys(
+            &mut data,
+            &[(&legacy[..16], 40, 1), (&malformed, 39, 2), (&long, 40, 3)],
+        );
+        let parsed = SPLicense::decode(&*data).unwrap();
+        assert_eq!(
+            parsed.content_keys.len(),
+            3,
+            "legacy view deliberately unchanged"
+        );
+        assert!(parsed.msixvc2_content_key(&legacy).is_none());
+        assert!(parsed.msixvc2_content_key(&malformed).is_none());
+        assert!(
+            parsed
+                .msixvc2_content_key(long[..32].try_into().unwrap())
+                .is_none()
+        );
     }
 
     #[test]

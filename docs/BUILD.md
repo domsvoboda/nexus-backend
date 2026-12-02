@@ -3,12 +3,12 @@
 Use Linux, Node.js 22 or newer and the Rust version in `build-config.json`.
 Native dependencies: a C/C++ toolchain, CMake, pkg-config, OpenSSL development headers, protobuf compiler, D-Bus development headers/daemon, GLib, Git, tar and xz.
 Ubuntu 22.04 packages are `build-essential cmake pkg-config libssl-dev protobuf-compiler libdbus-1-dev dbus-daemon libglib2.0-0 tar xz-utils`.
-The native Nexus Backend uses the launcher's sign-in UI and builds both binaries with `--no-default-features`. The legacy Electron build uses the same switch plus `--features xodus-cli/linux-keyring,xodus-service/linux-keyring` for the desktop keyring.
+The native Nexus Backend uses the launcher's sign-in UI, disables default features and enables `xodus-cli/msixvc2-stage` for verified fresh MSIXVC2 installs. Legacy MSIXVC streaming remains available. The legacy Electron build instead uses `--features xodus-cli/linux-keyring,xodus-service/linux-keyring` for the desktop keyring.
 
 ```sh
 node --test scripts/ci/*.test.mjs
 node scripts/test-backend.mjs
-cargo build --locked --release --no-default-features -p xodus-cli -p xodus-service
+cargo build --locked --release --no-default-features --features xodus-cli/msixvc2-stage -p xodus-cli -p xodus-service
 ```
 
 The native tests use synthetic credentials, loopback endpoints and private test buses. Do not run `xodus-service --help`: the service starts authentication instead of parsing help.
