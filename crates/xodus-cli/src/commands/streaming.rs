@@ -71,6 +71,12 @@ enum ProgressEvent {
     Paused { paused: bool },
     Completed { success: bool },
     Traffic { network: u64, reused: u64 },
+    #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
+    Msixvc2Plan { total: u64, logical: u64 },
+    #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
+    Msixvc2Received(u64),
+    #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
+    Msixvc2Writing,
 }
 
 pub async fn run(
@@ -85,6 +91,20 @@ pub async fn run(
     control_stdin: bool,
     selected_content_id: Option<String>,
 ) -> ExitCode {
+    run_with_new_install(client, tokens, source, destination, try_skip_ntfs, parallel, market,
+        progress_json, control_stdin, selected_content_id, false).await
+}
+
+pub(crate) async fn run_with_new_install(
+    client: &reqwest::Client, tokens: &TokenManager, source: String, destination: String,
+    try_skip_ntfs: bool, parallel: Option<usize>, market: Option<String>, progress_json: bool,
+    control_stdin: bool, selected_content_id: Option<String>, fresh_msixvc2: bool,
+) -> ExitCode {
+    if fresh_msixvc2 && (destination != "." || selected_content_id.is_none() || !progress_json
+        || !cfg!(all(target_os = "linux", feature = "msixvc2-stage"))) {
+        eprintln!("MSIXVC2 requires a new Store base installation in a private reservation.");
+        return ExitCode::FAILURE;
+    }
     if selected_content_id.is_some() && (Uuid::try_parse(&source).is_ok() || source.contains("://")) {
         eprintln!("Package selection requires a Store product ID");
         return ExitCode::FAILURE;
@@ -121,17 +141,32 @@ pub async fn run(
             rx,
             progress_json,
             pause,
+            None,
         )
         .await;
     } else {
+        let mut fresh_selection = None;
         let vurl = if source.starts_with("http://") || source.starts_with("https://") {
             source
         } else {
             let content_id = if Uuid::try_parse(&source).is_err() {
                 let region = market.clone().unwrap_or("US".into()).to_uppercase();
                 let content_id_task = match crate::package_plan::resolve(client, &source.to_uppercase(), &region).await {
-                    Ok(plan) => if selected_content_id.is_some() { plan.select(selected_content_id.as_deref()) }
-                        else { plan.without_durable_selection().select(None) },
+                    Ok(plan) => {
+                        let plan = if selected_content_id.is_some() { plan } else { plan.without_durable_selection() };
+                        let result = plan.select(selected_content_id.as_deref());
+                        if fresh_msixvc2 {
+                            fresh_selection = result.as_ref().ok().and_then(|id| {
+                                plan.choices.iter().find(|row| row.supported && row.kind == "Game" && row.content_id == *id)
+                                    .and_then(|row| Uuid::parse_str(id).ok().map(|cid| (row.product_id.clone(), cid)))
+                            });
+                            if fresh_selection.is_none() {
+                                eprintln!("MSIXVC2 staging is restricted to the selected Store base game.");
+                                return ExitCode::FAILURE;
+                            }
+                        }
+                        result
+                    },
                     Err(error) => Err(error),
                 };
                 let Ok(content_id) = content_id_task else {
@@ -209,6 +244,7 @@ pub async fn run(
             rx,
             progress_json,
             pause,
+            fresh_selection,
         )
         .await;
     }
@@ -228,6 +264,7 @@ async fn run_cli_reader<Reader>(
     mut rx: Receiver<ProgressEvent>,
     progress_json: bool,
     pause: tokio::sync::watch::Receiver<bool>,
+    fresh_selection: Option<(String, Uuid)>,
 ) -> ExitCode
 where
     Reader: AsyncRead + Unpin,
@@ -275,6 +312,8 @@ where
                     total_progess.set_message(name);
                 }
                 ProgressEvent::Paused { .. } | ProgressEvent::Traffic { .. } => {}
+                #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
+                ProgressEvent::Msixvc2Plan { .. } | ProgressEvent::Msixvc2Received(_) | ProgressEvent::Msixvc2Writing => {}
                 ProgressEvent::Completed { .. } => break,
             }
         }
@@ -293,6 +332,7 @@ where
         url,
         tx,
         pause,
+        fresh_selection,
     )
     .await;
     tx.send(ProgressEvent::Completed {
@@ -318,11 +358,53 @@ async fn run_reader<Reader>(
     url: &str,
     tx: &Sender<ProgressEvent>,
     pause: tokio::sync::watch::Receiver<bool>,
+    _fresh_selection: Option<(String, Uuid)>,
 ) -> ExitCode
 where
     Reader: AsyncRead + Unpin,
 {
-    let out: &Path = Path::new(&destination);
+    // The legacy updater cannot adopt an MSIXVC2 stage or reinterpret a new
+    // descriptor as XVD. Reject both before creating any cache or lock.
+    let out = Path::new(&destination);
+    if let Err(error) = crate::installation_state::require_legacy_layout(out) {
+        eprintln!("Cannot start this download: {error}");
+        return ExitCode::FAILURE;
+    }
+    use crate::msixvc2_metadata::ReadTiming;
+    let timing = if url.starts_with("file://") { ReadTiming::LocalFile } else { ReadTiming::HttpRange };
+    let reader = match crate::msixvc2_metadata::inspect_input(reader, l, timing).await {
+        Ok(crate::msixvc2_metadata::Input::Legacy(reader)) => reader,
+        Ok(crate::msixvc2_metadata::Input::Msixvc2 { metadata: descriptor, snapshot: _snapshot }) => {
+            #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
+            if let Some((store, content)) = _fresh_selection {
+                use crate::msixvc2_install::TransferEvent;
+                return match crate::msixvc2_install::stage_store(&_snapshot, &store, content, tokens, async |event| {
+                    let progress = match event {
+                        TransferEvent::Planned { download_bytes, logical_bytes } => ProgressEvent::Msixvc2Plan { total: download_bytes, logical: logical_bytes },
+                        TransferEvent::Received(bytes) => ProgressEvent::Msixvc2Received(bytes),
+                        TransferEvent::Writing => ProgressEvent::Msixvc2Writing,
+                    };
+                    let _ = tx.send(progress).await;
+                }).await {
+                    Ok(_) => ExitCode::SUCCESS,
+                    Err(message) => {
+                        eprintln!("{message}");
+                        ExitCode::FAILURE
+                    }
+                };
+            }
+            eprintln!("NEXUS_TRANSFER_DIAGNOSTIC_V1 msixvc2-unsupported 0");
+            eprintln!(
+                "MSIXVC2 descriptor recognized ({} declared files). The legacy installer does not install this format.",
+                descriptor.file_count,
+            );
+            return ExitCode::FAILURE;
+        }
+        Err(error) => {
+            failure::report_metadata(&error);
+            return ExitCode::FAILURE;
+        }
+    };
 
     if let Err(error) = std::fs::create_dir_all(out) {
         failure::report(&error); return ExitCode::FAILURE;

@@ -76,7 +76,7 @@ test('the native version and both executable package versions agree', () => {
 test('Nexus distribution ties filenames, tag, title, portable fields and arch to one checked config', () => {
   const dist=backendDistribution(config);
   assert.deepEqual(dist,{nexus:true,tag:'nexus-backend-v0.2.18',title:'Nexus Backend 0.2.18',packagePrefix:'nexus-backend',authUi:'external-stdio-v1',
-    accountFields:{credentialFormat,minimumLauncher,sdkBaseVersion,accountStatus},architectures:{x64:'x86_64'},cargoFeatures:['--no-default-features']});
+    accountFields:{credentialFormat,minimumLauncher,sdkBaseVersion,accountStatus},architectures:{x64:'x86_64'},cargoFeatures:['--no-default-features','--features','xodus-cli/msixvc2-stage']});
   assert.deepEqual(backendBuildMatrix(config),{include:[{suffix:'x86_64',runner:'ubuntu-22.04'}]});
   assert.deepEqual(backendBuildMatrix(legacy),{include:[{suffix:'x86_64',runner:'ubuntu-22.04'},{suffix:'aarch64',runner:'ubuntu-22.04-arm'}]});
   assert.equal(backendDistribution(legacy).tag,'backend-v0.2.16');

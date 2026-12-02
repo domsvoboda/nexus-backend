@@ -13,7 +13,8 @@ pub fn set_limit_kib(kib: u32) {
         .speed
         .send_replace(u64::from(kib.min(1_048_576)) * 1024);
 }
-pub(crate) async fn acquire(bytes: usize) {
+/// Pace bytes against the shared process-wide payload download limit.
+pub async fn acquire(bytes: usize) {
     shared().acquire(bytes).await;
 }
 struct Limiter {

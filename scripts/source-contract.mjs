@@ -24,7 +24,7 @@ export function backendDistribution(config) {
     authUi: config.authUi,
     accountFields: nexus ? Object.fromEntries(accountFieldNames.map(key => [key, config[key]])) : {},
     architectures: nexus ? {x64: 'x86_64'} : {x64: 'x86_64', arm64: 'aarch64'},
-    cargoFeatures: nexus ? ['--no-default-features'] : ['--no-default-features', '--features', 'xodus-cli/linux-keyring,xodus-service/linux-keyring'],
+    cargoFeatures: nexus ? ['--no-default-features', '--features', 'xodus-cli/msixvc2-stage'] : ['--no-default-features', '--features', 'xodus-cli/linux-keyring,xodus-service/linux-keyring'],
   };
 }
 export function backendBuildMatrix(config) {
