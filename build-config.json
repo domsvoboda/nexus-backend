@@ -7,7 +7,7 @@
     "commit": "53ea781dcd073e31d7ea68e894134e9c959bff04"
   },
   "rust": "1.99.0",
-  "cargoLockSha256": "49fcada6bfee799377377ab1845c6642bb0588f5484ffb232f6f24bd23c73389",
+  "cargoLockSha256": "3ddbcc7d9af92e84f3aeaf92defdbdeb8f7c6f682594d0003afb5de9e12bdef9",
   "compatibility": "linux-run-v25",
   "authUi": "external-stdio-v1",
   "credentialFormat": "nexus-portable-v1",

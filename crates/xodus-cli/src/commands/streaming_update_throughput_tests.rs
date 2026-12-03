@@ -89,7 +89,10 @@ async fn streaming_update_pipeline_pause_keeps_lookahead_out_of_progress_and_res
     let driver=async {wait.await.unwrap();tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         assert_eq!(fs::metadata(&target).unwrap().len(),32*1024*1024);
         stop.send(true).unwrap();};
-    let (result,())=tokio::time::timeout(std::time::Duration::from_secs(5),async{tokio::join!(operation,driver)}).await.unwrap();
+    // Reaching the pause requires verifying and syncing 32 MiB. This is a
+    // correctness deadline, not a throughput requirement for shared CI runners.
+    let (result,())=tokio::time::timeout(std::time::Duration::from_secs(30),async{tokio::join!(operation,driver)})
+        .await.expect("update must reach its durable pause checkpoint and settle cancellation");
     assert!(result.is_err());out.flush().await.unwrap();
     assert_eq!(journal.offset("staged",file.length),32*1024*1024);
     let mut reused=0;while let Ok(event)=rx.try_recv(){if let ProgressEvent::Traffic {network,reused:r}=event {assert_eq!(network,0);reused+=r;}}

@@ -80,6 +80,9 @@ pub struct SPLicense {
     pub encrypted_device_key: Option<Box<EncryptedDeviceKey>>,
     pub content_keys: HashMap<uuid::Uuid, PackedContentKey>,
     msixvc2_content_keys: HashMap<[u8; 32], Option<PackedContentKey>>,
+    /// Complete identifiers populated by `parse_base64_with_full_content_keys`, including the second EAppx GUID.
+    /// The legacy UUID map above retains the XVD/CIK interface.
+    pub full_content_keys: HashMap<Vec<u8>, PackedContentKey>,
     pub keyholder_public_key: Vec<u8>,
     pub keyholder_policies: Vec<u8>,
     pub license_policies: Vec<u8>,
@@ -222,7 +225,11 @@ impl SPLicense {
     /// Merges a tag-length-value from the `reader` into this [`SPLicense`].
     ///
     /// Returns None if there are none TLVs left in the reader.
-    fn merge_tlv<R: Read>(&mut self, mut reader: R) -> Result<Option<()>, SPLicenseDecodeError> {
+    fn merge_tlv<R: Read>(
+        &mut self,
+        mut reader: R,
+        strict_content_keys: bool,
+    ) -> Result<Option<()>, SPLicenseDecodeError> {
         let mut buffer = [0u8; 4];
 
         // Doesn't use read_u32 to allow checking for EOF without error
@@ -268,6 +275,13 @@ impl SPLicense {
                 while offset < size {
                     let id_len = read_u16(&mut reader)? as usize;
                     let declared_key_len = read_u16(&mut reader)? as usize;
+                    if size - offset < 4 + id_len + 40
+                        || (strict_content_keys && declared_key_len != 40)
+                    {
+                        return Err(
+                            io::Error::other("invalid packed content key record length").into()
+                        );
+                    }
 
                     if id_len < 16 {
                         return Err(SPLicenseDecodeError::InvalidPackedContentKeyIdLength {
@@ -275,23 +289,24 @@ impl SPLicense {
                         });
                     }
 
-                    let prefix: [u8; 16] = read_array(&mut reader)?;
-                    let suffix = read_vec(&mut reader, id_len - prefix.len())?;
+                    let full_id = read_vec(&mut reader, id_len)?;
+                    let key_id = uuid::Uuid::from_bytes_le(full_id[..16].try_into().unwrap());
                     let key = PackedContentKey(read_array(&mut reader)?);
 
-                    // Only the explicit 32-byte identifier can authorize MSIXVC2.
-                    // A malformed or repeated full identifier remains unusable.
-                    if suffix.len() == 16 {
-                        let mut full = [0; 32];
-                        full[..16].copy_from_slice(&prefix);
-                        full[16..].copy_from_slice(&suffix);
+                    // An ambiguous or malformed MSIXVC2 identifier cannot authorize a key.
+                    if let Ok(id) = <[u8; 32]>::try_from(full_id.as_slice()) {
                         self.msixvc2_content_keys
-                            .entry(full)
+                            .entry(id)
                             .and_modify(|stored| *stored = None)
                             .or_insert_with(|| (declared_key_len == key.0.len()).then_some(key));
                     }
-                    self.content_keys
-                        .insert(uuid::Uuid::from_bytes_le(prefix), key);
+                    if strict_content_keys && self.full_content_keys.insert(full_id, key).is_some()
+                    {
+                        return Err(
+                            io::Error::other("duplicate packed content key identifier").into()
+                        );
+                    }
+                    self.content_keys.insert(key_id, key);
                     offset += 4 + id_len + 40;
                 }
             }
@@ -364,7 +379,14 @@ impl SPLicense {
         Ok(Some(()))
     }
 
-    pub fn decode<R: Read>(mut reader: R) -> Result<Self, SPLicenseDecodeError> {
+    pub fn decode<R: Read>(reader: R) -> Result<Self, SPLicenseDecodeError> {
+        Self::decode_with_content_keys(reader, false)
+    }
+
+    fn decode_with_content_keys<R: Read>(
+        mut reader: R,
+        strict_content_keys: bool,
+    ) -> Result<Self, SPLicenseDecodeError> {
         // Decode the header
         let _header: [u8; 4] = read_array(&mut reader)?;
         let _offset = read_u32(&mut reader)?;
@@ -373,7 +395,7 @@ impl SPLicense {
         let mut license = Self::default();
 
         // Merge fields from the stream into the license until EOF
-        while let Some(()) = license.merge_tlv(&mut reader)? {}
+        while let Some(()) = license.merge_tlv(&mut reader, strict_content_keys)? {}
 
         Ok(license)
     }
@@ -386,7 +408,13 @@ impl SPLicense {
 
     pub fn parse_base64(string: &str) -> Result<SPLicense, SPLicenseParseError> {
         let data = BASE64_STANDARD.decode(string)?;
-        Ok(SPLicense::decode(&*data)?)
+        Ok(Self::decode(&*data)?)
+    }
+
+    /// Retain complete key identifiers and reject duplicate or malformed key records.
+    pub fn parse_base64_with_full_content_keys(string: &str) -> Result<Self, SPLicenseParseError> {
+        let data = BASE64_STANDARD.decode(string)?;
+        Ok(Self::decode_with_content_keys(&*data, true)?)
     }
 }
 
@@ -633,5 +661,67 @@ mod tests {
         let license =
             SPLicense::decode(Cursor::new(data)).expect("Valid UTF-16 package name should decode");
         assert_eq!(license.package_name, test_name);
+    }
+}
+
+#[cfg(test)]
+mod content_key_identifier_tests {
+    use super::SPLicense;
+    // The public decoder must retain both GUIDs even when their first GUID is
+    // shared. UUID-only consumers retain their existing map representation.
+    #[test]
+    fn complete_eappx_ids_survive_a_shared_first_guid() {
+        let mut bytes = vec![0; 8];
+        let mut records = Vec::new();
+        for tail in [2, 3] {
+            records.extend_from_slice(&32u16.to_le_bytes());
+            records.extend_from_slice(&40u16.to_le_bytes());
+            records.extend_from_slice(&[1; 16]);
+            records.extend_from_slice(&[tail; 16]);
+            records.extend_from_slice(&[tail; 40]);
+        }
+        bytes.extend_from_slice(&0xcau32.to_le_bytes());
+        bytes.extend_from_slice(&(records.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&records);
+        let license = SPLicense::decode_with_content_keys(&bytes[..], true).unwrap();
+        let first = [vec![1; 16], vec![2; 16]].concat();
+        let second = [vec![1; 16], vec![3; 16]].concat();
+        assert_eq!(license.full_content_keys.len(), 2);
+        assert!(license.full_content_keys.contains_key(&first));
+        assert!(license.full_content_keys.contains_key(&second));
+        assert_eq!(license.content_keys.len(), 1);
+    }
+
+    #[test]
+    fn wrapped_key_length_must_match_the_declared_record() {
+        for declared in [0u16, 39, 41] {
+            let mut bytes = vec![0; 8];
+            bytes.extend_from_slice(&0xcau32.to_le_bytes());
+            bytes.extend_from_slice(&60u32.to_le_bytes());
+            bytes.extend_from_slice(&16u16.to_le_bytes());
+            bytes.extend_from_slice(&declared.to_le_bytes());
+            bytes.extend_from_slice(&[1; 16]);
+            bytes.extend_from_slice(&[2; 40]);
+            assert!(SPLicense::decode_with_content_keys(&bytes[..], true).is_err());
+        }
+    }
+
+    #[test]
+    fn legacy_sixteen_byte_ids_keep_their_uuid_identity() {
+        let mut bytes = vec![0; 8];
+        bytes.extend_from_slice(&0xcau32.to_le_bytes());
+        bytes.extend_from_slice(&60u32.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(&40u16.to_le_bytes());
+        bytes.extend_from_slice(&[1; 16]);
+        bytes.extend_from_slice(&[2; 40]);
+        let license = SPLicense::decode_with_content_keys(&bytes[..], true).unwrap();
+        assert_eq!(license.content_keys.len(), 1);
+        assert!(
+            license
+                .content_keys
+                .contains_key(&uuid::Uuid::from_bytes_le([1; 16]))
+        );
+        assert!(license.full_content_keys.contains_key(&vec![1; 16]));
     }
 }

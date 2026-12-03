@@ -3,6 +3,7 @@
     "-p",
     "xodus-cli"
   ],
+  ["-p", "xodus", "licensing::splicense"],
   [
     "-p",
     "xodus-cli",
@@ -118,6 +119,7 @@
     "xodus",
     "ticket_diagnostic_"
   ],
+  ["-p", "xodus", "store_license"],
   [
     "-p",
     "xodus-service",
@@ -179,5 +181,10 @@
   [
     "-p",
     "xodus-dlc-projection-host"
+  ],
+  [
+    "-p",
+    "xodus-service",
+    "session_broker"
   ]
 ]
