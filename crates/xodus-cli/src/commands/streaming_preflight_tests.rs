@@ -180,3 +180,100 @@ fn streaming_update_preserves_uninstalled_optional_archive_placeholders() {
     assert!(pending_files(root.path(),&files,&files).unwrap().is_empty());
     assert_eq!(std::fs::metadata(root.path().join("optional.ucas")).unwrap().len(),0);
 }
+
+#[test]
+fn streaming_ntfs_empty_files_preserve_legacy_checkpoint_and_resume_bytes() {
+    use std::fs;
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path();
+    let folder = resume::lock(path).unwrap();
+    let segment = SegmentFile {
+        offset: 4096,
+        length: 65_536,
+        keep_encrypted: false,
+        data_hashs: vec![],
+    };
+    let segments = HashMap::from([("body.bin".to_owned(), segment)]);
+    let body = vec![0x4bu8; 65_536];
+    fs::write(path.join("body.bin"), &body).unwrap();
+    fs::write(path.join(".xodus-streaming.msixvc"), b"already finalized").unwrap();
+    let mut previous = resume::Journal::open(path, "same-package", &segments).unwrap();
+    previous.checkpoint("body.bin", body.len() as u64).unwrap();
+    drop(previous);
+    let journal_path = path.join(".nexus-streaming-v1.jsonl");
+    let pending = update::pending(path, &segments, &segments, false).unwrap();
+    let identity = resume::Journal::identity("same-package", &segments).unwrap();
+    let resumed = resume::Journal::open_with_identity(path, &identity).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert!(pending.iter().all(|(name, file)| update::completed(&resumed, path, name, file)));
+    let old_journal = fs::read(&journal_path).unwrap();
+
+    let names = [r"tiles\pc\local.json".to_owned(), "BODY.BIN".to_owned()];
+    empty_files::materialize(folder.directory(), &segments, &names).unwrap();
+    assert_eq!(fs::metadata(path.join("tiles/pc/local.json")).unwrap().len(), 0);
+    assert!(!path.join("BODY.BIN").exists());
+    assert_eq!(fs::read(path.join("body.bin")).unwrap(), body);
+    assert_eq!(fs::read(&journal_path).unwrap(), old_journal);
+    empty_files::materialize(folder.directory(), &segments, &names).unwrap();
+    assert!(update::completed(&resumed, path, "body.bin", &segments["body.bin"]));
+}
+
+#[test]
+fn streaming_ntfs_empty_files_never_replace_existing_content_or_follow_symlinks() {
+    use std::{fs, os::unix::fs::symlink};
+
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let path = root.path();
+    let folder = resume::lock(path).unwrap();
+    let write = |name: &str| {
+        empty_files::materialize(folder.directory(), &HashMap::new(), &[name.to_owned()])
+    };
+    write(r"fresh\nested\empty.json").unwrap();
+    let empty = path.join("fresh/nested/empty.json");
+    assert_eq!(fs::read(&empty).unwrap(), b"");
+    write(r"fresh\nested\empty.json").unwrap();
+    fs::write(&empty, b"existing config").unwrap();
+    empty_files::materialize(
+        folder.directory(),
+        &HashMap::new(),
+        &[r"fresh\nested\empty.json".into(), "another.empty".into()],
+    ).unwrap();
+    assert_eq!(fs::read(&empty).unwrap(), b"existing config");
+    assert_eq!(fs::read(path.join("another.empty")).unwrap(), b"");
+
+    symlink(outside.path(), path.join("parent-link")).unwrap();
+    symlink(outside.path().join("new.json"), path.join("leaf-link.json")).unwrap();
+    for name in [
+        "parent-link/new.json", "leaf-link.json", "fresh", "../escaped.json",
+        "base.json:ADS", ".xodus-streaming.msixvc", ".NEXUS-UPDATE-V1/file",
+    ] {
+        assert!(write(name).is_err(), "unexpectedly accepted {name}");
+    }
+    assert!(fs::read_dir(outside.path()).unwrap().next().is_none());
+    assert!(fs::symlink_metadata(path.join("leaf-link.json")).unwrap().is_symlink());
+}
+
+#[test]
+fn streaming_ntfs_empty_files_are_bound_to_the_initial_directory() {
+    use std::{fs, os::unix::fs::symlink};
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path();
+    fs::create_dir_all(path.join("original/stage")).unwrap();
+    fs::create_dir_all(path.join("replacement/stage")).unwrap();
+    symlink(path.join("original"), path.join("alias")).unwrap();
+    let stage = path.join("alias/stage");
+    let folder = resume::lock(&stage).unwrap();
+    folder.verify_destination(&stage).unwrap();
+    fs::remove_file(path.join("alias")).unwrap();
+    symlink(path.join("replacement"), path.join("alias")).unwrap();
+    assert!(folder.verify_destination(&stage).is_err());
+
+    // Even if the alias changed after the caller's check, fd-relative
+    // materialization cannot target a substituted directory.
+    empty_files::materialize(folder.directory(), &HashMap::new(), &["nested/empty".into()]).unwrap();
+    assert!(path.join("original/stage/nested/empty").is_file());
+    assert!(!path.join("replacement/stage/nested").exists());
+}

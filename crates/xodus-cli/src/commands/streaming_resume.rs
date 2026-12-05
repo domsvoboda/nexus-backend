@@ -204,16 +204,53 @@ async fn streaming_resume_repairs_old_encrypted_tail_with_actual_range_download(
     }
 }
 
-pub(super) fn lock(root: &Path) -> io::Result<File> {
-    let path = target(root, ".nexus-streaming.lock")?;
-    let file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)?;
+pub(super) struct FolderLock {
+    directory: File,
+    _lock: File,
+}
+
+impl FolderLock {
+    pub(super) fn directory(&self) -> &File {
+        &self.directory
+    }
+
+    pub(super) fn verify_destination(&self, root: &Path) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let held = self.directory.metadata()?;
+        let named = open_directory(root)?.metadata()?;
+        if (held.dev(), held.ino()) != (named.dev(), named.ino()) {
+            return Err(io::Error::other("the package destination changed during transfer"));
+        }
+        Ok(())
+    }
+}
+
+fn open_directory(root: &Path) -> io::Result<File> {
+    use rustix::fs::{self, Mode, OFlags};
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    Ok(fs::open(root, flags, Mode::empty())?.into())
+}
+
+pub(super) fn lock(root: &Path) -> io::Result<FolderLock> {
+    use rustix::fs::{self, Mode, OFlags};
+    use std::os::unix::fs::MetadataExt;
+    let directory = open_directory(root)?;
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = File::from(fs::openat(
+        &directory,
+        ".nexus-streaming.lock",
+        flags,
+        Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::ROTH,
+    )?);
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(io::Error::other("unsafe package destination lock"));
+    }
     fs2::FileExt::try_lock_exclusive(&file)
         .map_err(|_| io::Error::other("another download is using this folder"))?;
-    Ok(file)
+    let lock = FolderLock { directory, _lock: file };
+    lock.verify_destination(root)?;
+    Ok(lock)
 }
 
 pub(super) fn target(root: &Path, name: &str) -> io::Result<PathBuf> {

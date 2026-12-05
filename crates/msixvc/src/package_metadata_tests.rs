@@ -107,3 +107,54 @@ async fn package_metadata_accepts_full_field_and_zero_length_at_section_end() {
     assert_eq!(files[&name].length,0);
     assert_eq!(files[&name].offset,start as u64+len);
 }
+
+#[test]
+fn streaming_ntfs_empty_files_are_opt_in_and_have_no_extent() {
+    use crate::streaming_ntfs::NtfsDataRunReport;
+
+    let report = |name: &str, value_length, resident_data, resident_empty_unnamed, runs: &[Option<u64>]| {
+        NtfsStreamLayoutReport {
+            file_record_number: 1,
+            path: name.to_owned(),
+            resident_data,
+            resident_data_length: if resident_data { value_length } else { 0 },
+            resident_empty_unnamed,
+            value_length,
+            data_runs: runs
+                .iter()
+                .map(|&start| NtfsDataRunReport { start, length: 4096 })
+                .collect(),
+        }
+    };
+    let reports = vec![
+        report("tiles/pc/local.json", 0, false, true, &[]),
+        report("resident.txt", 21, true, false, &[]),
+        report("missing-runs.bin", 4096, false, false, &[]),
+        report("empty-nonresident.bin", 0, false, false, &[]),
+        report("empty-attribute-list.bin", 0, false, false, &[]),
+        report("fragmented.bin", 8192, false, false, &[Some(4096), Some(8192)]),
+        report("sparse.bin", 4096, false, false, &[None]),
+        report("zero-with-run.bin", 0, false, false, &[Some(4096)]),
+        report("some.bin:stream", 0, false, false, &[]),
+        report("$System", 0, false, true, &[]),
+        report("Game.EXE", 4096, false, false, &[Some(8192)]),
+    ];
+    // Files with absent $DATA never have a report. An entirely empty report
+    // list must not invent a file or directory.
+    assert!(plan_ntfs_streams(Vec::new(), 0, 0, false, true).empty_files.is_empty());
+    let legacy = plan_ntfs_streams(reports.clone(), 4096, 32_768, false, false);
+    let streaming = plan_ntfs_streams(reports.clone(), 4096, 32_768, false, true);
+    assert!(legacy.empty_files.is_empty());
+    assert_eq!(streaming.empty_files, [r"tiles\pc\local.json"]);
+    assert_eq!(legacy.segments.len(), 2);
+    assert_eq!(streaming.segments.len(), legacy.segments.len());
+    for (name, old) in legacy.segments {
+        let current = &streaming.segments[&name];
+        assert_eq!((current.offset, current.length, current.keep_encrypted),
+                   (old.offset, old.length, old.keep_encrypted));
+    }
+    let only_plain = plan_ntfs_streams(reports, 4096, 12_288, true, true);
+    assert_eq!(only_plain.segments.len(), 1);
+    assert!(!only_plain.segments.contains_key("Game.EXE"));
+    assert_eq!(only_plain.empty_files, streaming.empty_files);
+}
