@@ -27,7 +27,7 @@ use crate::models::xvd::{
     XvdSegmentMetadataSegment, XvdSegmentMetadataSegmentFlags, XvdUserDataHeader,
     XvdUserDataPackageFileEntry, XvdUserDataPackageFilesHeader,
 };
-use crate::streaming_ntfs::collect_ntfs_stream_layouts;
+use crate::streaming_ntfs::{NtfsStreamLayoutReport, collect_ntfs_stream_layouts};
 use crate::streaming_http::{Policy, RangeReader, TransferError};
 
 #[path = "streaming_hash_cache.rs"]
@@ -348,6 +348,55 @@ pub struct SegmentFile {
     pub length: u64,
     pub data_hashs: Vec<[u8; 20]>,
     pub keep_encrypted: bool,
+}
+
+pub struct NtfsStreamingPlan {
+    pub segments: HashMap<String, SegmentFile>,
+    /// Explicit empty unnamed data streams with no extent. These are not
+    /// segments and must not participate in range I/O or resume identity.
+    pub empty_files: Vec<String>,
+}
+
+fn plan_ntfs_streams(
+    reports: Vec<NtfsStreamLayoutReport>,
+    partition_offset: u64,
+    drive_plain_end: u64,
+    only_plain: bool,
+    collect_empty: bool,
+) -> NtfsStreamingPlan {
+    let mut segments = HashMap::new();
+    let mut empty_files = Vec::new();
+    for report in reports {
+        if report.path.starts_with('$') || report.path.contains(':') {
+            continue;
+        }
+        // A missing run alone is not proof of an intentionally empty file.
+        if report.resident_empty_unnamed && report.value_length == 0 {
+            if collect_empty {
+                empty_files.push(report.path.replace('/', "\\"));
+            }
+            continue;
+        }
+        if report.resident_data || report.data_runs.len() != 1 {
+            continue;
+        }
+        let Some(start) = report.data_runs[0].start else {
+            continue;
+        };
+        if only_plain && partition_offset + start >= drive_plain_end {
+            continue;
+        }
+        segments.insert(
+            report.path.replace('/', "\\"),
+            SegmentFile {
+                offset: partition_offset + start,
+                length: report.value_length,
+                data_hashs: vec![],
+                keep_encrypted: !only_plain && report.path.to_ascii_lowercase().ends_with(".exe"),
+            },
+        );
+    }
+    NtfsStreamingPlan { segments, empty_files }
 }
 
 impl SegmentFile {
@@ -746,6 +795,29 @@ impl XvdFile {
     where
         Reader: AsyncRead + AsyncSeek + Unpin,
     {
+        Ok(self.plan_ntfs(file, only_plain, false).await?.segments)
+    }
+
+    pub async fn parse_ntfs_streaming_plan<Reader>(
+        &self,
+        file: Reader,
+        only_plain: bool,
+    ) -> Result<NtfsStreamingPlan, Box<dyn std::error::Error>>
+    where
+        Reader: AsyncRead + AsyncSeek + Unpin,
+    {
+        self.plan_ntfs(file, only_plain, true).await
+    }
+
+    async fn plan_ntfs<Reader>(
+        &self,
+        file: Reader,
+        only_plain: bool,
+        collect_empty: bool,
+    ) -> Result<NtfsStreamingPlan, Box<dyn std::error::Error>>
+    where
+        Reader: AsyncRead + AsyncSeek + Unpin,
+    {
         let drive_data_offset = self.layout.drive_data.start.to_bytes().0;
         let drive_size = self.header.drive_size;
         let drive_plain_len = self.non_encrypted_prefix_len(drive_data_offset, drive_size.0);
@@ -799,43 +871,15 @@ impl XvdFile {
                 partition_plain_len,
             );
 
-            let reports = collect_ntfs_stream_layouts(&mut fs)?;
-            let mut files = HashMap::new();
-
-            for report in reports {
-                if report.path.starts_with('$') || report.path.contains(':') {
-                    continue;
-                }
-                if report.resident_data || report.data_runs.len() != 1 {
-                    continue;
-                }
-
-                let Some(data_run) = report.data_runs.first() else {
-                    continue;
-                };
-                let Some(start) = data_run.start else {
-                    continue;
-                };
-
-                if only_plain && partition_offset + start >= drive_data_offset + drive_plain_len {
-                    continue;
-                }
-
-                files.insert(
-                    report.path.replace("/", "\\"),
-                    SegmentFile {
-                        offset: partition_offset + start,
-                        length: report.value_length,
-                        data_hashs: vec![],
-                        keep_encrypted: !only_plain
-                            && report.path.to_ascii_lowercase().ends_with(".exe"),
-                    },
-                );
-            }
-
-            self.populate_segment_hashes(&mut files)?;
-
-            Ok(files)
+            let mut plan = plan_ntfs_streams(
+                collect_ntfs_stream_layouts(&mut fs)?,
+                partition_offset,
+                drive_data_offset + drive_plain_len,
+                only_plain,
+                collect_empty,
+            );
+            self.populate_segment_hashes(&mut plan.segments)?;
+            Ok(plan)
         })
     }
 

@@ -23,6 +23,8 @@ mod progress;
 mod resume;
 #[path = "streaming_failure.rs"]
 mod failure;
+#[path = "streaming_empty_files.rs"]
+mod empty_files;
 #[path = "streaming_update.rs"]
 mod update;
 
@@ -409,7 +411,7 @@ where
     if let Err(error) = std::fs::create_dir_all(out) {
         failure::report(&error); return ExitCode::FAILURE;
     }
-    let _folder_lock = match resume::lock(out) {
+    let folder_lock = match resume::lock(out) {
         Ok(lock) => lock,
         Err(error) => {
             eprintln!("Cannot start this download: {error}");
@@ -430,6 +432,7 @@ where
     };
     let mut rfiles: HashMap<String, SegmentFile> = HashMap::new();
     let mut lfiles: HashMap<String, SegmentFile> = HashMap::new();
+    let mut ntfs_empty_files = Vec::new();
 
     let files = match remote_xvd
         .parse_user_package_files(&mut remote_file)
@@ -459,13 +462,14 @@ where
         })
         .await
         .ok();
-        let sfiles = match remote_xvd
-            .parse_ntfs_segment_metadata(&mut remote_file, !rfiles.is_empty())
+        let plan = match remote_xvd
+            .parse_ntfs_streaming_plan(&mut remote_file, !rfiles.is_empty())
             .await {
-            Ok(files) => files,
+            Ok(plan) => plan,
             Err(error) => { failure::report_metadata(error.as_ref()); return ExitCode::FAILURE; }
         };
-        rfiles.extend(sfiles);
+        rfiles.extend(plan.segments);
+        ntfs_empty_files = plan.empty_files;
     }
 
     let file = OpenOptions::new()
@@ -756,6 +760,12 @@ where
     })
     .await
     .ok();
+    if let Err(error) = folder_lock.verify_destination(out).and_then(|()| {
+        empty_files::materialize(folder_lock.directory(), &rfiles, &ntfs_empty_files)
+    }).and_then(|()| folder_lock.verify_destination(out)) {
+        failure::report(&error);
+        return ExitCode::FAILURE;
+    }
     if let Err(error) = crate::installation_state::finish(out, &cache_path, &final_path) {
         failure::report(&error);
         return ExitCode::FAILURE;
