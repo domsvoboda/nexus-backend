@@ -50,6 +50,18 @@
       "approvedBy": "domsvoboda",
       "realGameTest": false,
       "evidence": "Explicit maintainer approval on 2026-12-01 to publish Nexus Backend 0.2.18 for Nexus Launcher 0.6.0 only. The successful explicit main workflow built the Linux x86_64 package on Ubuntu 22.04 and passed 42 native test groups with no failures. Verified the original candidate files, binary and source SHA-512 checksums, recipe and source provenance, all packed members and the ELF x86_64 target. Both the package manifest and the digest-bound notes require the native launcher 0.6.0. No real account, game or installed profile was used. Publish only these exact bytes as the immutable Nexus tag, not Latest; leave the Electron channel and backend 0.2.16 unchanged."
+    },
+    {
+      "kind": "backend",
+      "repository": "domsvoboda/nexus-backend",
+      "runId": "47544949044",
+      "commit": "0d1d696d347337f5f62efaa6fdda46ae5153b22b",
+      "manifestSha256": "16849cfbab401ec66bf1eca1ee6f25761c2ca52dc54773db61fb972fa172919d",
+      "notesSha256": "f9d841ae15c23f98510e412cdadb13e74a4ba35a99439b6d6769fc45d45b349d",
+      "approved": true,
+      "approvedBy": "domsvoboda",
+      "realGameTest": false,
+      "evidence": "Explicit maintainer approval on 2026-12-05 to publish the verified Nexus Backend 0.2.19 candidate after reviewing the release notes. The explicit main build and source checks succeeded. Verified the original artifact index and asset SHA-256 digests, binary and corresponding-source SHA-512 checksums, package recipe and source identity, exact archive members and Linux x86_64 ELF target. The native manifest requires Launcher 0.6.0. Wolfenstein II data was examined read-only to identify the failure; no real-game test, actual DLC resume or installed Backend activation was performed with these candidate bytes. Publish this original CI candidate under the immutable Nexus tag, not Latest, without rebuilding or changing the Electron channel."
     }
   ]
 }
