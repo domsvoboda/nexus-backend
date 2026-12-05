@@ -18,6 +18,8 @@ pub struct NtfsStreamLayoutReport {
     pub path: String,
     pub resident_data: bool,
     pub resident_data_length: u64,
+    /// An actual unnamed resident DATA attribute with zero bytes.
+    pub resident_empty_unnamed: bool,
     pub value_length: u64,
     pub data_runs: Vec<NtfsDataRunReport>,
 }
@@ -127,6 +129,7 @@ where
                 path: full_path,
                 resident_data: !value.is_empty(),
                 resident_data_length: value.len(),
+                resident_empty_unnamed: stream_name.is_empty() && value.is_empty(),
                 value_length,
                 data_runs: Vec::new(),
             },
@@ -135,6 +138,7 @@ where
                 path: full_path,
                 resident_data: false,
                 resident_data_length: 0,
+                resident_empty_unnamed: false,
                 value_length,
                 data_runs: value
                     .data_runs()
@@ -146,6 +150,7 @@ where
                 path: full_path,
                 resident_data: false,
                 resident_data_length: 0,
+                resident_empty_unnamed: false,
                 value_length,
                 data_runs: synthesize_data_runs_from_value(
                     fs,
