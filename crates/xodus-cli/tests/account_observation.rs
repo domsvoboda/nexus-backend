@@ -156,11 +156,16 @@ fn read_only_library_missing_device_has_typed_fallback_and_never_writes() {
     let args = ["library", "--json", "--market", "CZ", "--read-only"];
     let selection = ProviderSelection::parse(Some("portable"), Some(PROFILE)).unwrap().unwrap();
     let (snapshot, _) = PortableBackend::observe_store_session(&selection, root.clone()).unwrap();
+    let canary = home.path().join("game-manifest-canary");
+    fs::write(&canary, b"1.2.3.4").unwrap();
+    let version = ["game-version", "--json", "--product", "AAA000000001", "--installed-version", "1.2.3.4"];
     for expired in [false, true] {
         if expired { manager.save_device_token(PASSPORT_STS.into(), token(-60, -30)).unwrap(); }
         let before = ciphertext(&root);
         assert_eq!(query(home.path(), &args), json!({"schema":1,"state":"needs-profile-lease","storeBinding":snapshot.cache_binding()}));
+        assert_eq!(query(home.path(), &version), json!({"schema":1,"state":"session-unavailable"}));
         assert!(ciphertext(&root) == before);
+        assert_eq!(fs::read(&canary).unwrap(), b"1.2.3.4");
     }
     let binding = ["library", "--json", "--read-only", "--binding-only"];
     assert_eq!(query(home.path(), &binding), json!({"schema":1,"storeBinding":snapshot.cache_binding()}));
