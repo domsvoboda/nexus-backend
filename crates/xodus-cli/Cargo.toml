@@ -1,6 +1,6 @@
 [package]
 name = "xodus-cli"
-version = "0.2.19"
+version = "0.2.20"
 edition = "2024"
 default-run = "xodus-cli"
 
