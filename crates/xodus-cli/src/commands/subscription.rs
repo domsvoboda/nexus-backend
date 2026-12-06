@@ -104,21 +104,36 @@ pub(super) async fn store_session(
     if tokens.get_license_user().map_err(|_| "stored-account")?.username != account {
         return Err("account-changed");
     }
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(super::session::REQUEST_TIMEOUT)
-        .user_agent("Xodus-Nexus-membership/0.2.3")
-        .build()
-        .map_err(|_| "http-client")?;
+    let client = store_http_client()?;
     let (selected, device, user, snapshot) = super::session::prepare_license(tokens, &client).await.map_err(|stage| {
         super::session::diagnostic(stage); stage
     })?;
     if selected != account { return Err("account-changed"); }
+    let ticket = exchange_store_ticket(&client, account, device, user, || {
+        tokens.validate_user_token_snapshot(&snapshot).map_err(|_|"account-changed")
+    }).await?;
+    Ok((client, ticket, snapshot))
+}
+
+pub(super) fn store_http_client() -> Result<reqwest::Client, &'static str> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(super::session::REQUEST_TIMEOUT)
+        .user_agent("Xodus-Nexus-membership/0.2.3")
+        .build()
+        .map_err(|_| "http-client")
+}
+
+pub(super) async fn exchange_store_ticket(
+    client: &reqwest::Client, account: &str,
+    device: xodus::models::secrets::LegacyToken, user: xodus::models::secrets::LegacyToken,
+    check_session: impl FnOnce() -> Result<(), &'static str>,
+) -> Result<String, &'static str> {
     // Genuine Microsoft Store ticket, not Xbox privileges, browser cookies or
     // a first-party client impersonation. Silent failure never opens another UI.
     let outcome = super::session::exchange(|| async {
         xodus::api::live::exchange_user_token(
-        &client,
+        client,
         user.clone(),
         account.into(),
         device.clone(),
@@ -133,7 +148,7 @@ pub(super) async fn store_session(
     .await
     .map_err(|error| super::session::classify(&error))
     }).await?;
-    tokens.validate_user_token_snapshot(&snapshot).map_err(|_|"account-changed")?;
+    check_session()?;
     if let Some(stage) = super::session::rejection(&outcome) { return Err(stage); }
     let token: Token = match outcome {
         ExchangeUserTokenOutcome::Issued(
@@ -147,8 +162,7 @@ pub(super) async fn store_session(
     let Token::Compact(ticket) = token else {
         return Err("store-ticket-type");
     };
-    let ticket = valid_store_ticket(ticket).ok_or("store-ticket-format")?;
-    Ok((client, ticket, snapshot))
+    valid_store_ticket(ticket).ok_or("store-ticket-format")
 }
 
 /// Delegation-compact tickets have no "&p=" part and arrive as "d=..."; both

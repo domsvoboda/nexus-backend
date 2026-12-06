@@ -1,13 +1,13 @@
 {
   "schema": 1,
-  "version": "0.2.19",
+  "version": "0.2.20",
   "repository": "domsvoboda/nexus-backend",
   "upstream": {
     "repository": "https://github.com/xodus-gaming/xodus.git",
     "commit": "53ea781dcd073e31d7ea68e894134e9c959bff04"
   },
   "rust": "1.99.0",
-  "cargoLockSha256": "bbf5d33737da11b5e3aed30219e03a98150776f51c405f1c3919369b6e80a927",
+  "cargoLockSha256": "b875dfa305b575cd371a8755b577290ad4130e8a78ea75eb783b46b90c76ba20",
   "compatibility": "linux-run-v25",
   "authUi": "external-stdio-v1",
   "credentialFormat": "nexus-portable-v1",

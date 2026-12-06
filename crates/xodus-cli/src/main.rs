@@ -151,11 +151,26 @@ enum SubCommand {
         json: bool,
     },
     #[command(about = "Read account product entitlements without starting sign-in")]
+    #[command(after_help = "Nexus capabilities: library-read-only-v1")]
     Library {
         #[arg(long, default_value_t = false)]
         json: bool,
         #[arg(long, default_value = "US")]
         market: String,
+        #[arg(long, help = "Read using an existing portable session without writing credentials")]
+        read_only: bool,
+        #[arg(long, requires_all = ["read_only", "json"], help = "Read the local Store session generation without network access")]
+        binding_only: bool,
+    },
+    #[command(about = "Check an installed package against the Store without writing credentials or files")]
+    #[command(after_help = "Nexus capabilities: store-version-read-only-v1")]
+    GameVersion {
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        product: String,
+        #[arg(long)]
+        installed_version: String,
     },
     Login {
         #[arg(long, default_value_t = false, help = "Sign in the Xbox player account instead of the license account")]
@@ -481,6 +496,24 @@ async fn run_main() -> ExitCode {
         return msixvc2_install::run(options, selection, captured).await;
     }
 
+    if let Some(SubCommand::Library { json, market, read_only: true, binding_only }) = &args.command {
+        let Some((selection, captured)) = &portable else {
+            eprintln!("NEXUS_LIBRARY_DIAGNOSTIC_V1 portable-profile-required 0 0");
+            return ExitCode::FAILURE;
+        };
+        if *binding_only {
+            return commands::library::binding(selection, &captured.profile_root);
+        }
+        return commands::library::run_read_only(selection, &captured.profile_root, *json, market.clone()).await;
+    }
+    if let Some(SubCommand::GameVersion { json, product, installed_version }) = &args.command {
+        let Some((selection, captured)) = &portable else {
+            eprintln!("NEXUS_GAME_VERSION_DIAGNOSTIC_V1 portable-profile-required");
+            return ExitCode::FAILURE;
+        };
+        return commands::game_version::run(selection, &captured.profile_root, product, installed_version, *json).await;
+    }
+
     // Bound connection setup, not the duration of actual game downloads.
     let client = match reqwest::ClientBuilder::new()
         .user_agent(format!("xodus-cli/{}", env!("CARGO_PKG_VERSION")))
@@ -549,6 +582,7 @@ async fn run_main() -> ExitCode {
             | SubCommand::GameActivity { .. }
             | SubCommand::Achievements { .. }
             | SubCommand::Library { .. }
+            | SubCommand::GameVersion { .. }
             | SubCommand::Clep { .. }
             | SubCommand::SpLicense { .. }
             | SubCommand::Logout { .. }
@@ -613,7 +647,8 @@ async fn run_main() -> ExitCode {
             )
             .await
         }
-        SubCommand::Library { json, market } => commands::library::run(&tokens, json, market).await,
+        SubCommand::Library { json, market, .. } => commands::library::run(&tokens, json, market).await,
+        SubCommand::GameVersion { .. } => ExitCode::FAILURE, // Only admitted by the early portable read arm.
         SubCommand::SavedAccounts { json, use_account, forget, enable } => {
             let changed=if enable {tokens.enable_saved_accounts()} else if let Some(name)=use_account {tokens.activate_saved_account(&name)} else if let Some(name)=forget {tokens.forget_saved_account(&name)} else {Ok(())};
             if let Err(error)=changed {error.report();return ExitCode::FAILURE;}
