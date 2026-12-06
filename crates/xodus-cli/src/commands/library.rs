@@ -105,6 +105,14 @@ async fn query(tokens: &TokenManager, market: &str) -> Result<Value, &'static st
     }
     let account = tokens.get_license_user().map_err(|_| "stored-account")?.username;
     let (client, ticket, snapshot) = super::subscription::store_session(tokens, &account).await?;
+    read_pages(&client, &ticket, &account, market, || {
+        tokens.validate_user_token_snapshot(&snapshot).map_err(|_|"account-changed")
+    }).await
+}
+
+async fn read_pages(client: &reqwest::Client, ticket: &str, account: &str, market: &str,
+    check_session: impl FnOnce() -> Result<(), &'static str>,
+) -> Result<Value, &'static str> {
     let mut all = Entitlements::default();
     let mut continuation: Option<String> = None;
     let mut seen = HashSet::new();
@@ -119,7 +127,7 @@ async fn query(tokens: &TokenManager, market: &str) -> Result<Value, &'static st
         );
         let mut request = client
             .get(url)
-            .header("Authorization", &ticket)
+            .header("Authorization", ticket)
             .header("X-MS-API-Version", "1.1")
             .header("Calling-App-Name", "Xodus-Nexus")
             .header("MS-CV", cv);
@@ -158,7 +166,7 @@ async fn query(tokens: &TokenManager, market: &str) -> Result<Value, &'static st
         let page: Value = serde_json::from_slice(&bytes).map_err(|_| "entitlements-json")?;
         all.add(&page)?;
         if continuation.is_none() {
-            tokens.validate_user_token_snapshot(&snapshot).map_err(|_|"account-changed")?;
+            check_session()?;
             all.finish();
             for (reason, count) in &all.reasons { diagnostic(reason, 0, *count); }
             diagnostic(if all.skipped > 0 { "partial" } else { "complete" }, 0, all.skipped);
@@ -168,6 +176,69 @@ async fn query(tokens: &TokenManager, market: &str) -> Result<Value, &'static st
         }
     }
     Err("entitlements-pagination")
+}
+
+/// Local opaque generation only. No account names, tokens or access claims.
+pub fn binding(selection: &crate::provider::ProviderSelection, root: &std::path::Path) -> ExitCode {
+    use xodus_portable_provider::PortableBackend;
+    match PortableBackend::observe_store_session(selection, root.into()) {
+        Ok((snapshot, _)) => {
+            println!("{}", json!({"schema":1,"storeBinding":snapshot.cache_binding()}));
+            ExitCode::SUCCESS
+        }
+        Err(_) => ExitCode::FAILURE,
+    }
+}
+
+/// No profile creation, account migration, device renewal or keyring fallback.
+/// In the ordinary path `query` can do those local writes under Core's lease.
+pub async fn run_read_only(selection: &crate::provider::ProviderSelection, root: &std::path::Path,
+    json_output: bool, market: String,
+) -> ExitCode {
+    use xodus::models::secrets::Token;
+    use xodus::tokens::session::{state, State};
+    use xodus_portable_provider::PortableBackend;
+    let market = market.to_ascii_uppercase();
+    if !json_output || market.len() != 2 || !market.bytes().all(|b| b.is_ascii_uppercase()) {
+        return ExitCode::FAILURE;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+    let check_time = || (tokio::time::Instant::now() < deadline).then_some(()).ok_or("timeout");
+    let result = tokio::time::timeout_at(deadline, async {
+        let (snapshot, device) = PortableBackend::observe_store_session(selection, root.into()).map_err(|_| "stored-account")?;
+        check_time()?;
+        let account = &snapshot.user().ok_or("stored-account")?.username;
+        let user = snapshot.token();
+        let now = chrono::Utc::now();
+        if state(&user, now) != State::Current { return Err("session-user-expired-or-invalid"); }
+        let check_session = || {
+            let current = PortableBackend::validate_observed_store_session(selection, root.into(), &snapshot);
+            check_time()?;
+            current.map_err(|_| "account-changed")
+        };
+        let needs_lease = || {
+            check_session()?;
+            Ok(json!({"schema":1,"state":"needs-profile-lease","storeBinding":snapshot.cache_binding()}))
+        };
+        let device = match device {
+            None => return needs_lease(),
+            Some(device) if state(&device, now) == State::Expired => return needs_lease(),
+            Some(device) if state(&device, now) == State::Current => device,
+            _ => return Err("session-device-invalid"),
+        };
+        let (Token::Legacy(device), Token::Legacy(user)) = (device, user) else { return Err("session-token-type"); };
+        let client = super::subscription::store_http_client()?;
+        let ticket = super::subscription::exchange_store_ticket(&client, account, device, user, &check_session).await?;
+        let mut page = read_pages(&client, &ticket, account, &market, check_session).await?;
+        page["storeBinding"] = snapshot.cache_binding().into();
+        Ok(page)
+    }).await;
+    match result {
+        Ok(Ok(value)) if check_time().is_ok() => { println!("{value}"); ExitCode::SUCCESS }
+        Ok(Ok(_)) => { diagnostic("timeout", 0, 0); ExitCode::FAILURE }
+        Ok(Err(stage)) => { diagnostic(stage, 0, 0); ExitCode::FAILURE }
+        Err(_) => { diagnostic("timeout", 0, 0); ExitCode::FAILURE }
+    }
 }
 
 pub async fn run(tokens: &TokenManager, json_output: bool, market: String) -> ExitCode {

@@ -151,11 +151,16 @@ enum SubCommand {
         json: bool,
     },
     #[command(about = "Read account product entitlements without starting sign-in")]
+    #[command(after_help = "Nexus capabilities: library-read-only-v1")]
     Library {
         #[arg(long, default_value_t = false)]
         json: bool,
         #[arg(long, default_value = "US")]
         market: String,
+        #[arg(long, help = "Read using an existing portable session without writing credentials")]
+        read_only: bool,
+        #[arg(long, requires_all = ["read_only", "json"], help = "Read the local Store session generation without network access")]
+        binding_only: bool,
     },
     Login {
         #[arg(long, default_value_t = false, help = "Sign in the Xbox player account instead of the license account")]
@@ -481,6 +486,17 @@ async fn run_main() -> ExitCode {
         return msixvc2_install::run(options, selection, captured).await;
     }
 
+    if let Some(SubCommand::Library { json, market, read_only: true, binding_only }) = &args.command {
+        let Some((selection, captured)) = &portable else {
+            eprintln!("NEXUS_LIBRARY_DIAGNOSTIC_V1 portable-profile-required 0 0");
+            return ExitCode::FAILURE;
+        };
+        if *binding_only {
+            return commands::library::binding(selection, &captured.profile_root);
+        }
+        return commands::library::run_read_only(selection, &captured.profile_root, *json, market.clone()).await;
+    }
+
     // Bound connection setup, not the duration of actual game downloads.
     let client = match reqwest::ClientBuilder::new()
         .user_agent(format!("xodus-cli/{}", env!("CARGO_PKG_VERSION")))
@@ -613,7 +629,7 @@ async fn run_main() -> ExitCode {
             )
             .await
         }
-        SubCommand::Library { json, market } => commands::library::run(&tokens, json, market).await,
+        SubCommand::Library { json, market, .. } => commands::library::run(&tokens, json, market).await,
         SubCommand::SavedAccounts { json, use_account, forget, enable } => {
             let changed=if enable {tokens.enable_saved_accounts()} else if let Some(name)=use_account {tokens.activate_saved_account(&name)} else if let Some(name)=forget {tokens.forget_saved_account(&name)} else {Ok(())};
             if let Err(error)=changed {error.report();return ExitCode::FAILURE;}

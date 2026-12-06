@@ -117,3 +117,148 @@ fn observation_refuses_invalid_legacy_identity_and_never_falls_back_from_corrupt
         assert!(ciphertext(&root) == before, "Invalid data must not be rewritten");
     }
 }
+
+#[test]
+fn read_only_library_refuses_missing_or_legacy_profile_without_writes() {
+    let args = ["library", "--json", "--market", "CZ", "--read-only"];
+    let home = tempfile::tempdir().unwrap();
+    let out = cli(home.path(), &args);
+    assert!(!out.status.success() && out.stdout.is_empty());
+    assert!(!home.path().join("state").exists());
+
+    let (backend, root) = store(home.path());
+    backend.set("user-session", &serde_json::to_vec(&json!({"user":{"username":USER,"puid":"fixture"},"tokens":{"http://Passport.NET/STS":"fixture"}})).unwrap()).unwrap();
+    let before = ciphertext(&root);
+    let out = cli(home.path(), &args);
+    assert!(!out.status.success() && out.stdout.is_empty());
+    assert!(backend.get(V2).unwrap().is_none());
+    assert!(ciphertext(&root) == before);
+}
+
+#[test]
+fn read_only_library_missing_device_has_typed_fallback_and_never_writes() {
+    use std::{collections::HashMap, sync::Arc};
+    use xodus::{models::{secrets::{LegacyToken, Token, User}, soap::Timestamp},
+        tokens::{backend::MemoryBackend, PASSPORT_STS, TokenManager}};
+    let home = tempfile::tempdir().unwrap();
+    let (backend, root) = store(home.path());
+    let manager = TokenManager::new(Arc::new(backend), Arc::new(MemoryBackend::default()));
+    let now = chrono::Utc::now();
+    let token = |created: i64, expires: i64| Token::Legacy(LegacyToken {
+        key_name: None, token: "only-a-fixture".into(), binary_secret: None, tpm_key: None,
+        lifetime: Timestamp { id: None, created: (now + chrono::Duration::minutes(created)).to_rfc3339(),
+            expires: (now + chrono::Duration::minutes(expires)).to_rfc3339() },
+    });
+    manager.save_user_session(User { username: USER.into(), puid: "fixture".into() },
+        HashMap::from([(PASSPORT_STS.into(), token(-30, 30))])).unwrap();
+    let active_operation = fs::File::open(home.path()).unwrap();
+    active_operation.try_lock().unwrap();
+    let args = ["library", "--json", "--market", "CZ", "--read-only"];
+    let selection = ProviderSelection::parse(Some("portable"), Some(PROFILE)).unwrap().unwrap();
+    let (snapshot, _) = PortableBackend::observe_store_session(&selection, root.clone()).unwrap();
+    for expired in [false, true] {
+        if expired { manager.save_device_token(PASSPORT_STS.into(), token(-60, -30)).unwrap(); }
+        let before = ciphertext(&root);
+        assert_eq!(query(home.path(), &args), json!({"schema":1,"state":"needs-profile-lease","storeBinding":snapshot.cache_binding()}));
+        assert!(ciphertext(&root) == before);
+    }
+    let binding = ["library", "--json", "--read-only", "--binding-only"];
+    assert_eq!(query(home.path(), &binding), json!({"schema":1,"storeBinding":snapshot.cache_binding()}));
+    manager.save_user_session(User { username: USER.into(), puid: "fixture".into() },
+        HashMap::from([(PASSPORT_STS.into(), token(-30, 30))])).unwrap();
+    assert_ne!(query(home.path(), &binding)["storeBinding"], snapshot.cache_binding());
+    assert!(matches!(PortableBackend::validate_observed_store_session(&selection, root, &snapshot),
+        Err(xodus::tokens::store::TokenStoreError::SessionChanged)));
+}
+
+/// Cross-repository smoke: the Core binary must be built with a local bundle
+/// lock pinning the backend from this test build. The fixture runs without a
+/// network and deliberately omits the device token/registration.
+#[test]
+#[ignore = "requires an isolated native launcher build with the candidate backend pinned"]
+fn pinned_core_serves_other_requests_while_store_reads_wait_for_local_observation() {
+    use std::{collections::HashMap, io::{Read, Write}, os::unix::fs::DirBuilderExt, process::Stdio,
+        sync::{Arc, mpsc}, thread, time::Duration};
+    use xodus::{models::{secrets::{LegacyToken, Token, User}, soap::Timestamp},
+        tokens::{backend::MemoryBackend, PASSPORT_STS, TokenManager}};
+    let exe = PathBuf::from(std::env::var_os("NEXUS_CONCURRENCY_FIXTURE_CORE").expect("pinned Core fixture"));
+    let profiles = PathBuf::from(std::env::var_os("NEXUS_CONCURRENCY_FIXTURE_PROFILES").expect("isolated bind-mounted profiles directory"));
+    let slot = tempfile::Builder::new().prefix("candidate-parallel-").tempdir_in(profiles).unwrap();
+    let profile = slot.path().join("service");
+    fs::DirBuilder::new().mode(0o700).create(&profile).unwrap();
+    let old_state = br#"{"settings":{"market":"CZ","firstRunCompleted":true,"interfaceLanguage":"en"}}"#;
+    fs::write(profile.join("launcher-state.json"), old_state).unwrap();
+    let selection = ProviderSelection::parse(Some("portable"), Some("native-test-profile")).unwrap().unwrap();
+    let root = profile_root(&profile.join("portable-sdk/sdk/state/xodus"), &selection.profile).unwrap();
+    let storage = Arc::new(PortableBackend::create(&selection, root.clone()).unwrap());
+    let manager = TokenManager::new(storage.clone(), Arc::new(MemoryBackend::default()));
+    let now = chrono::Utc::now();
+    manager.save_user_session(User { username: USER.into(), puid:"fixture".into() }, HashMap::from([(PASSPORT_STS.into(), Token::Legacy(LegacyToken {
+        key_name:None, token:"isolated-fixture".into(), binary_secret:None, tpm_key:None,
+        lifetime:Timestamp { id:None, created:(now-chrono::Duration::minutes(1)).to_rfc3339(), expires:(now+chrono::Duration::minutes(10)).to_rfc3339() },
+    }))])).unwrap();
+    let before = ciphertext(&root);
+    let held = fs::File::open(&profile).unwrap();
+    held.try_lock().unwrap();
+
+    struct KillOnFailure(std::process::Child);
+    impl Drop for KillOnFailure {
+        fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); }
+    }
+    let home = slot.path().join("home");
+    fs::DirBuilder::new().mode(0o700).create(&home).unwrap();
+    let mut child = KillOnFailure(Command::new(exe).env_clear().env("HOME",&home).env("XDG_DATA_HOME",home.join("data"))
+        .env("XDG_CONFIG_HOME",home.join("config")).env("XDG_STATE_HOME",home.join("state"))
+        .arg("--rust-core").arg(&profile).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap());
+    let mut input = child.0.stdin.take().unwrap();
+    let mut output = child.0.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel::<Value>();
+    let reader = thread::spawn(move || {
+        let mut len = [0; 4];
+        while output.read_exact(&mut len).is_ok() {
+            let len = u32::from_be_bytes(len) as usize;
+            assert!(len <= 1024 * 1024);
+            let mut raw = vec![0; len];
+            output.read_exact(&mut raw).unwrap();
+            if tx.send(serde_json::from_slice(&raw).unwrap()).is_err() { break; }
+        }
+    });
+    let mut request = |id, method, args| {
+        let bytes = serde_json::to_vec(&json!({"v":1,"kind":"request","window":"main","id":id,"method":method,"args":args})).unwrap();
+        input.write_all(&(bytes.len() as u32).to_be_bytes()).unwrap();
+        input.write_all(&bytes).unwrap();
+    };
+    let next = || rx.recv_timeout(Duration::from_secs(8)).expect("Core response deadline");
+    let response = || loop { let frame = next(); if frame["kind"] == "response" { break frame; } };
+    assert_eq!(next()["kind"], "ready");
+    request("account", "account-refresh", json!([]));
+    assert_eq!(response()["ok"], true);
+
+    // Both cold reads wait in the real account observer while the exclusive
+    // operation lease is also held. The Core must still process unrelated work.
+    let guard = storage.mutation_lock().unwrap();
+    request("library", "account-library", json!(["all",null,true,null]));
+    request("store", "store-access", json!([["AAA000000001"]]));
+    request("snapshot", "get-snapshot", json!([]));
+    assert_eq!(response()["id"], "snapshot");
+    request("language", "update-settings", json!([{"interfaceLanguage":"de"}]));
+    let saved = response();
+    assert_eq!(saved["id"], "language");
+    assert_eq!(saved["result"]["interfaceLanguage"], "de");
+    drop(guard);
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let denied = response();
+        assert_eq!(denied["error"]["code"], "LIBRARY_PROFILE_BUSY");
+        ids.push(denied["id"].as_str().unwrap().to_owned());
+    }
+    ids.sort();
+    assert_eq!(ids, ["library", "store"]);
+    assert_eq!(fs::read(profile.join("launcher-state.json")).unwrap(), old_state);
+    assert!(ciphertext(&root) == before);
+    assert!(fs::File::open(&profile).unwrap().try_lock().is_err());
+    request("shutdown", "shutdown", json!([]));
+    assert_eq!(response()["id"], "shutdown");
+    assert!(child.0.wait().unwrap().success());
+    reader.join().unwrap();
+}
