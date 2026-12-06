@@ -220,11 +220,11 @@
     "name": "xbox_delegation_ticket_reaches_the_real_user_request_without_an_extra_prefix"
   },
   {
-    "file": "crates/xodus-service/src/store_license.rs",
+    "file": "crates/xodus/src/store_license.rs",
     "name": "store_license_accepts_delegation_compact_user_tickets"
   },
   {
-    "file": "crates/xodus-service/src/store_license.rs",
+    "file": "crates/xodus/src/store_license.rs",
     "name": "store_license_jwe_keeps_existing_request_and_opaque_ticket_behavior"
   },
   {
@@ -934,5 +934,93 @@
   {
     "file": "crates/xodus-cli/src/main.rs",
     "name": "account_cli_json_and_help_preserve_single_and_player_only_contract"
+  },
+  {
+    "file": "crates/xodus-cli/src/store_bundle_tests.rs",
+    "name": "store_command_installs_and_runs_verified_neutral_outer_bundle"
+  },
+  {
+    "file": "crates/xodus-cli/src/store_bundle_tests.rs",
+    "name": "store_command_requires_collection_and_final_same_account_authorization"
+  },
+  {
+    "file": "crates/xodus-cli/src/store_bundle_tests.rs",
+    "name": "store_command_evaluates_newest_without_downgrade_and_honors_explicit_outer_version"
+  },
+  {
+    "file": "crates/xodus-cli/src/store_bundle_tests.rs",
+    "name": "store_command_rejects_unbound_corrupt_and_ambiguous_deliveries"
+  },
+  {
+    "file": "crates/xodus-cli/src/store_bundle_tests.rs",
+    "name": "store_command_never_accepts_local_unsigned_flags_or_failed_verification"
+  },
+  {
+    "file": "crates/xodus-cli/src/store_bundle_tests.rs",
+    "name": "store_command_reacquires_expired_urls_with_bounded_failure_and_clean_retry"
+  },
+  {
+    "file": "crates/xodus-cli/src/store_bundle_tests.rs",
+    "name": "store_run_rejects_inconsistent_provenance_and_partial_state"
+  },
+  {
+    "file": "crates/xodus-cli/src/store_bundle_tests.rs",
+    "name": "store_command_rejects_signed_but_wrong_identity_frameworks_and_separate_resources"
+  },
+  {
+    "file": "crates/xodus-cli/src/store_bundle_tests.rs",
+    "name": "store_command_bounds_metadata_and_interrupted_downloads"
+  },
+  {
+    "file": "crates/xodus-cli/src/store_bundle_tests.rs",
+    "name": "store_command_competing_writers_publish_once_and_preserve_unrelated_files"
+  },
+  {
+    "file": "crates/xodus-cli/src/store_bundle_tests.rs",
+    "name": "store_command_cancellation_drops_only_owned_staging_and_allows_retry"
+  },
+  {
+    "file": "crates/xodus-cli/tests/store_bundle.rs",
+    "name": "store_install_preflights_before_accessing_credentials"
+  },
+  {
+    "file": "crates/xodus-cli/src/store_bundle_tests.rs",
+    "name": "store_command_installs_transitive_frameworks_and_run_uses_owned_layouts"
+  },
+  {
+    "file": "crates/xodus-cli/src/store_bundle_tests.rs",
+    "name": "store_command_rejects_incompatible_framework_candidates_and_manifest_identities"
+  },
+  {
+    "file": "crates/xodus-cli/src/store_bundle_tests.rs",
+    "name": "store_command_rejects_invalid_framework_graphs_without_ready_partial_installations"
+  },
+  {
+    "file": "crates/xodus-cli/src/store_bundle_tests.rs",
+    "name": "store_command_rejects_corrupt_ambiguous_and_verifier_rejected_frameworks_and_retries"
+  },
+  {
+    "file": "crates/xodus-cli/src/store_bundle_tests.rs",
+    "name": "store_command_account_change_during_framework_transfer_cleans_up_and_allows_retry"
+  },
+  {
+    "file": "crates/xodus-cli/src/store_bundle_tests.rs",
+    "name": "store_command_merges_shared_transitive_minimum_versions_and_run_rejects_missing_inventory"
+  },
+  {
+    "file": "crates/xodus-cli/src/store_bundle_tests.rs",
+    "name": "store_command_bounds_framework_closure_and_rejects_duplicate_declarations"
+  },
+  {
+    "file": "crates/xodus-cli/tests/local_bundle.rs",
+    "name": "package_commands_install_inspect_prepare_and_run_local_and_legacy_metadata"
+  },
+  {
+    "file": "crates/xodus-cli/tests/store_bundle.rs",
+    "name": "package_commands_advertise_only_implemented_formats_without_accounts"
+  },
+  {
+    "file": "crates/xodus-cli/src/store_bundle_tests.rs",
+    "name": "package_command_preserves_store_authorization_and_identity_bound_execution"
   }
 ]

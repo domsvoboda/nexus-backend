@@ -31,6 +31,12 @@ rustix = "1.1.4"
 zeroize = { version = "1.9.0", optional = true }
 ctrlc = "3.5.2"
 nix = "0.31.3"
+zip = { version = "4", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+quick-xml = "0.42.0"
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+# Reuse the locked decoder, without invoking the EAppx dependency parser.
+flate2 = { version = "1.1.10", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 xodus-dlc-projection-host = { path = "../xodus-dlc-projection-host" }

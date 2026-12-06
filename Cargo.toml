@@ -18,3 +18,9 @@ console-subscriber = "0.5"
 
 [patch.crates-io]
 ntfs = { git = "https://github.com/xodus-gaming/ntfs.git" }
+
+# The multi-GiB bundle regression hashes input and installed files repeatedly.
+# Test inherits dev, including the CLI spawned by integration tests.
+# Keep application code and debug assertions at their normal development settings.
+[profile.dev.package."sha2:0.10.9"]
+opt-level = 3
