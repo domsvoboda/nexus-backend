@@ -293,6 +293,7 @@ impl<R> Write for XvdStream<R> {
 pub struct XvdFile {
     header: XvdHeader,
     layout: XvdLayout,
+    installation_layout_id: Option<Uuid>,
     encrypted_section_infos: Vec<EncryptedSectionInfo>,
 }
 
@@ -428,6 +429,34 @@ impl XvdFile {
         self.header.vduid
     }
 
+    /// XVC package identity used by layout_<ID>.xml. The volume ID used for
+    /// licensing is distinct and must not be used to select this layout.
+    pub fn installation_layout_id(&self) -> Option<Uuid> {
+        self.installation_layout_id
+    }
+
+    /// Physical game region for a complete, hash-described segment. Do not
+    /// infer membership for NTFS-only, zero-length or system-region entries.
+    pub fn installation_region(&self, file: &SegmentFile) -> Option<u32> {
+        let length = file.length.div_ceil(PAGE_SIZE as u64).checked_mul(PAGE_SIZE as u64)?;
+        if length == 0 || !file.offset.is_multiple_of(PAGE_SIZE as u64) ||
+            length / PAGE_SIZE as u64 != file.data_hashs.len() as u64
+        {
+            return None;
+        }
+        let end = file.offset.checked_add(length)?;
+        let mut sections = self.encrypted_section_infos.iter().filter(|section| {
+            section.section_offset <= file.offset && section.section_offset.checked_add(section.section_length)
+                .is_some_and(|last| end <= last)
+        });
+        let section = sections.next()?;
+        if sections.next().is_some() { return None; }
+        match section.header_id {
+            XvcRegionId::Other(id) if id < 0x40000000 => Some(id),
+            _ => None,
+        }
+    }
+
     pub fn resume_identity(&self) -> String {
         let mut identity = self.header.signature.to_vec();
         identity.extend(self.header.top_hash_block_hash);
@@ -481,6 +510,7 @@ impl XvdFile {
         let layout = xvd_header.layout();
 
         let mut region_headers: Vec<XvcRegionHeader> = Vec::new();
+        let mut installation_layout_id = None;
 
         // TODO: Check if we have proper content type
         if layout.xvc_info.len > Bytes(0) {
@@ -495,6 +525,7 @@ impl XvdFile {
             };
 
             let region_count = xvc_info.region_count;
+            installation_layout_id = Some(xvc_info.content_id).filter(|id| !id.is_nil());
 
             if xvc_info.version >= 1 {
                 let mut buf = XvcRegionHeader::buffer();
@@ -566,6 +597,7 @@ impl XvdFile {
         Ok(XvdFile {
             header: xvd_header,
             layout,
+            installation_layout_id,
             encrypted_section_infos: enc_sections,
         })
     }

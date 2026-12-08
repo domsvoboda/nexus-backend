@@ -461,7 +461,7 @@ fn checked_relative_path(name: &str) -> std::io::Result<PathBuf> {
 
 // Resolve physical Linux names independently from Windows package metadata.
 // Preserve aliases inside the package, but never follow a path outside it.
-fn resolve_package_file(root: &Path, name: &str) -> std::io::Result<PathBuf> {
+pub(super) fn resolve_package_file(root: &Path, name: &str) -> std::io::Result<PathBuf> {
     let relative = checked_relative_path(name)?;
     let base = root.canonicalize()?;
     let mut current = base.clone();
@@ -1085,6 +1085,18 @@ pub async fn run(
     command.env_remove(MOUNT_WORKSPACE_ENV);
     #[cfg(target_os = "linux")]
     command.env_remove(crate::dlc_view_launch::PORT_ENV).env_remove(crate::dlc_view_launch::KEY_ENV);
+    #[cfg(target_os = "linux")]
+    {
+        use super::wingdk_chunks;
+        command.env_remove(wingdk_chunks::LAYOUT_ENV);
+        if materialize_chain && let Some(view) = &launch_mirror {
+            match wingdk_chunks::prepare(&out_absolute, view.path(), entry_suffix, &lfiles, &xvd, *full_key) {
+                Ok(Some(layout)) => { command.env(wingdk_chunks::LAYOUT_ENV, layout); }
+                Ok(None) => (),
+                Err(error) => tracing::debug!(kind = ?error.kind(), "optional WinGDK chunk projection skipped"),
+            }
+        }
+    }
     // Propagate (or explicitly clear) the credential-provider selection.
     match provider {
         Some(captured) => captured.apply_to(command.as_std_mut()),

@@ -14,6 +14,8 @@ pub mod subscription;
 pub mod session;
 pub mod library;
 pub mod game_version;
+#[cfg(target_os = "linux")]
+mod wingdk_chunks;
 #[cfg(unix)]
 pub mod run;
 pub mod splicense;
