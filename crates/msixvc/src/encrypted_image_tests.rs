@@ -15,7 +15,7 @@ fn fixture(length: u64) -> (XvdFile, SegmentFile, [u8; 32], Vec<u8>, Vec<u8>) {
     let region = XvcRegionId::Other(7);
     let id = Uuid::nil();
     let units: Vec<u32> = (0..stored/PAGE_SIZE).map(|i| (i * 7 + 17) as u32).collect();
-    let xvd = XvdFile { header, layout, encrypted_section_infos: vec![EncryptedSectionInfo {
+    let xvd = XvdFile { header, layout, installation_layout_id: None, encrypted_section_infos: vec![EncryptedSectionInfo {
         section_offset: 0, section_length: stored as u64, header_id: region, vduid: id,
         data_units: Some(units.clone()), first_segment_index: 0, data_hashs: vec![],
     }] };
@@ -30,6 +30,18 @@ fn fixture(length: u64) -> (XvdFile, SegmentFile, [u8; 32], Vec<u8>, Vec<u8>) {
         encrypt_page_xts(page.try_into().unwrap(), TweakGenerator::new(region,id).with_data_unit(units[i]), &tweak_cipher, &data_cipher);
     }
     (xvd, content, key, plain[..length as usize].to_vec(), encrypted)
+}
+
+#[test]
+fn installation_region_requires_a_single_hash_described_physical_extent() {
+    let (xvd, mut file, _, _, _) = fixture(4097);
+    assert_eq!(xvd.installation_region(&file), None);
+    file.data_hashs = vec![[0; 20]; 2];
+    assert_eq!(xvd.installation_region(&file), Some(7));
+    file.offset = 1;
+    assert_eq!(xvd.installation_region(&file), None);
+    file.offset = 4096;
+    assert_eq!(xvd.installation_region(&file), None);
 }
 
 #[test]

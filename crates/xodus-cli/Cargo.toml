@@ -34,6 +34,9 @@ nix = "0.31.3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 xodus-dlc-projection-host = { path = "../xodus-dlc-projection-host" }
+flate2 = "1.1"
+sha1 = "0.10"
+roxmltree = "0.21"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
