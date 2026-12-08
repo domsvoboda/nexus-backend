@@ -14,6 +14,7 @@ mod account_metadata;
 mod simple_context;
 mod store_license;
 mod store_updates;
+mod store_user_id;
 mod utils;
 mod provider;
 

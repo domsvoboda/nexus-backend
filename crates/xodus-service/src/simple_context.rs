@@ -2,8 +2,8 @@
 
 use std::{sync::Arc, time::Duration};
 
-use xodus::models::secrets::LegacyToken;
-use xodus::tokens::TokenManager;
+use xodus::models::secrets::{LegacyToken, Token};
+use xodus::tokens::{AccountRole, TokenManager, UserTokenSnapshot};
 
 // Clones share the HTTP transport pool and token manager, not mutable per-peer
 // protocol state. Authentication remains attached to individual requests.
@@ -12,21 +12,36 @@ pub struct SimpleContext {
     pub client: reqwest::Client,
     pub device_token: Option<LegacyToken>,
     tokens: Arc<TokenManager>,
+    store_user_id_binding: Option<String>,
 }
 
 impl SimpleContext {
     pub fn new(device_token: LegacyToken, tokens: Arc<TokenManager>) -> Self {
         let client = service_client(Duration::from_secs(60));
+        // Type 7 has no account selector. This service must not start minting
+        // keys for a newly selected Store account during a game session.
+        let store_user_id_binding = tokens
+            .user_token_snapshot_role(AccountRole::License)
+            .ok()
+            .filter(|snapshot| snapshot.user().is_some() && matches!(snapshot.token(), Token::Legacy(_)))
+            .map(|snapshot| snapshot.cache_binding());
 
         Self {
             client,
             device_token: Some(device_token),
             tokens,
+            store_user_id_binding,
         }
     }
 
     pub fn tokens(&self) -> &Arc<TokenManager> {
         &self.tokens
+    }
+
+    pub fn store_user_id_snapshot(&self) -> Option<UserTokenSnapshot> {
+        let binding = self.store_user_id_binding.as_deref()?;
+        let snapshot = self.tokens.user_token_snapshot_role(AccountRole::License).ok()?;
+        (snapshot.user().is_some() && snapshot.cache_binding() == binding).then_some(snapshot)
     }
 }
 

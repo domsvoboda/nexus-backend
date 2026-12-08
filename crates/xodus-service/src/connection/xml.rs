@@ -49,6 +49,11 @@ pub async fn parse_message(
             let result = crate::store_license::handle(context, &buffer).await;
             Ok(quick_xml::se::to_string(&result)?.into_bytes())
         }
+        XodusMessageType::StoreUserStoreIdRequest => {
+            // This frame contains a publisher ticket. Never route it through the
+            // MSA branch or log its body, decoded fields, or transport errors.
+            Ok(crate::store_user_id::handle(context, &buffer).await)
+        }
         XodusMessageType::MsaTokenRequest => {
             tracing::debug!("Raw buffer: {buffer:?}");
             let string_buf = std::str::from_utf8(&buffer)?;
