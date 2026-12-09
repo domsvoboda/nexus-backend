@@ -74,6 +74,18 @@
       "approvedBy": "domsvoboda",
       "realGameTest": false,
       "evidence": "Explicit maintainer approval on 2026-12-06 to promote Nexus Backend 0.2.20 after reviewing the exact English release notes. The explicit main workflow completed the Ubuntu 22.04 x86_64 build, account-free native checks and candidate binding. Verified the original Actions manifest and asset SHA-256 digests, binary and corresponding-source SHA-512 checksums, recipe and source provenance, exact archive members and ELF x86_64 target. The official backend CLI bytes passed isolated native Launcher 0.6.0 Core checks, including a paired synthetic portable-session lock-contention fixture. No live Store session, game, user profile or installed backend was tested or changed. Publish only these exact bytes under the immutable Nexus tag, not Latest; keep backend 0.2.16 and the Electron channel unchanged. No rebuild or local activation."
+    },
+    {
+      "kind": "backend",
+      "repository": "domsvoboda/nexus-backend",
+      "runId": "48349063821",
+      "commit": "bd6aec81ced70c86236312191a2f6ffcfa675b77",
+      "manifestSha256": "aa3b6c8e7494aaafa021db8d7c02cb608ff7fd3defd056876167d8d8bcea3e27",
+      "notesSha256": "bb0552418c3e033ae86207882fd9a84ed03be2005fe2717a5359806abf06d19c",
+      "approved": true,
+      "approvedBy": "domsvoboda",
+      "realGameTest": true,
+      "evidence": "Explicit maintainer authorization on 2026-12-09 after review of the English notes and hands-on confirmation of Redfall and South of Midnight with the matching Standard runtime and this backend. The explicit main Linux x86_64 build, native tests and candidate packaging passed. Verified original manifest and asset digests, binary and source SHA-512 pairs, packaged member hashes, recipe provenance and the saved-players capability. No live CachyOS or account-switching claim. Promote the exact immutable Nexus candidate only, not Latest. Retain the Electron backend channel."
     }
   ]
 }
