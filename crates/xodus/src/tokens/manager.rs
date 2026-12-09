@@ -13,6 +13,7 @@ pub use user_snapshot::UserTokenSnapshot;
 #[path = "accounts.rs"]
 mod accounts;
 pub use accounts::{AccountRole,AccountIdentitySnapshot};
+pub use accounts::{SavedPlayerAction, SavedPlayerStatus};
 
 mod keys {
     pub const DEV_LICENSE: &str = "dev_license";

@@ -1,6 +1,10 @@
 use super::*;
 use std::collections::BTreeMap;
 
+#[path = "saved_players.rs"]
+mod saved_players;
+pub use saved_players::{SavedPlayerAction, SavedPlayerStatus};
+
 pub(super) const ACCOUNT_STATE: &str = "user-accounts-v2";
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SAVED: usize = 64;
@@ -401,6 +405,8 @@ impl TokenManager {
         }
         if attempt.role == AccountRole::License {
             s.remember(c.clone())?;
+        } else {
+            self.remember_player_login_unlocked(&s, &c)?;
         }
         s.slot_mut(attempt.role).replace(Some(c));
         self.write_accounts_unlocked(&s)
@@ -428,6 +434,8 @@ impl TokenManager {
         let mut s = self.accounts_unlocked()?;
         if role == AccountRole::License {
             s.remember(c.clone())?;
+        } else {
+            self.remember_player_login_unlocked(&s, &c)?;
         }
         s.slot_mut(role).replace(Some(c));
         self.write_accounts_unlocked(&s)
@@ -465,6 +473,9 @@ impl TokenManager {
             s.store.replace(None);
         }
         if player {
+            // An ordinary sign-out still works if remembering the old player
+            // fails. The encrypted vault is not a prerequisite for sign-out.
+            let _ = self.keep_departing_player_unlocked(&s);
             s.player.replace(None);
         }
         self.write_accounts_unlocked(&s)?;
@@ -499,6 +510,8 @@ impl TokenManager {
     ) -> Result<(), TokenStoreError> {
         let _guard = self.persistent_update()?;
         let mut s = self.accounts_unlocked()?;
+        // Like saved Store sign-ins, explicit retention survives sign-out.
+        let _ = self.keep_departing_player_unlocked(&s);
         s.store.replace(None);
         s.player.replace(None);
         self.write_accounts_unlocked(&s)?;

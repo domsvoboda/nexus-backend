@@ -478,6 +478,8 @@ fn map_store_error(error: StoreError) -> TokenStoreError {
 }
 
 impl TokenBackend for PortableBackend {
+    fn supports_saved_players(&self) -> bool { true }
+
     /// Cross-process guard. Overrides the SDK's process-local default, as the
     /// trait requires for a persistent backend shared by CLI and service.
     fn mutation_lock(&self) -> Result<Box<dyn TokenMutationGuard + '_>, TokenStoreError> {
