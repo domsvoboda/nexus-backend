@@ -30,7 +30,7 @@ fn fixture(names: &[&str]) -> (XvdFile, Vec<u8>, usize) {
         put32(&mut bytes,entry+524,(payload-16) as u32);
     }
     bytes[start+payload..start+payload+4].copy_from_slice(b"test");
-    (XvdFile{header,layout,encrypted_section_infos:vec![]},bytes,start)
+    (XvdFile{header,layout,installation_layout_id:None,encrypted_section_infos:vec![]},bytes,start)
 }
 
 #[tokio::test]
