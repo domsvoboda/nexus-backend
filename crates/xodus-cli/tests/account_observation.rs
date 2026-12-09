@@ -51,6 +51,44 @@ fn reading_account_and_saved_status_does_not_upgrade_the_encrypted_session() {
 }
 
 #[test]
+fn saved_players_cli_switches_only_xbox_and_rejects_stale_requests() {
+    use std::{collections::HashMap, sync::Arc};
+    use xodus::{models::{secrets::{LegacyToken, Token, User}, soap::Timestamp}, tokens::{backend::MemoryBackend, PASSPORT_STS, TokenManager}};
+    let home = tempfile::tempdir().unwrap();
+    let (backend, root) = store(home.path());
+    let manager = TokenManager::new(Arc::new(backend), Arc::new(MemoryBackend::default()));
+    let identity=|name:&str| User {username:name.into(),puid:format!("fixture-{name}")};
+    let tokens=|name:&str| HashMap::from([(PASSPORT_STS.into(),Token::Legacy(LegacyToken{
+        key_name:None,token:format!("fixture-ticket-{name}"),binary_secret:None,tpm_key:None,
+        lifetime:Timestamp{id:None,created:"2000-01-01T00:00:00Z".into(),expires:"2099-01-01T00:00:00Z".into()},
+    }))]);
+    manager.save_user_session(identity(USER),tokens("store")).unwrap();
+    let read = || query(home.path(), &["saved-players","--json"]);
+    let before = ciphertext(&root);
+    let status = read();
+    assert_eq!(status["players"]["enabled"],false);
+    assert_eq!(ciphertext(&root),before);
+    let scope=|view:&Value| format!("--scope={}",view["players"]["scope"].as_str().unwrap());
+    let enabled=query(home.path(), &["saved-players","--json","--enable",&scope(&status)]);
+    assert_eq!(enabled["players"]["enabled"],true);
+    for player in ["one@example.invalid","two@example.invalid"] {
+        manager.save_player_session(identity(player),tokens(player)).unwrap();
+    }
+    let ready=read();
+    let before=ciphertext(&root);
+    let use_first="--use=one@example.invalid";
+    assert!(!cli(home.path(), &["saved-players","--json",use_first,&scope(&enabled)]).status.success());
+    assert_eq!(ciphertext(&root),before);
+    let switched=query(home.path(), &["saved-players","--json",use_first,&scope(&ready)]);
+    assert_eq!(switched["players"]["active"],"one@example.invalid");
+    assert_eq!(switched["players"]["store"],USER);
+    assert!(!switched.to_string().contains("fixture-ticket"));
+    let forgotten=query(home.path(), &["saved-players","--json","--forget=two@example.invalid",&scope(&switched)]);
+    assert_eq!(forgotten["players"]["accounts"],json!(["one@example.invalid"]));
+    assert_eq!(query(home.path(), &["account","--json"]), json!({"stored":true,"username":USER,"player":{"username":"one@example.invalid"}}));
+}
+
+#[test]
 fn rejected_reauthentication_does_not_migrate_legacy_ciphertext() {
     let home = tempfile::tempdir().unwrap();
     let (backend, root) = store(home.path());

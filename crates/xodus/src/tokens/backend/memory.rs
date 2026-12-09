@@ -16,6 +16,9 @@ pub struct MemoryBackend {
 }
 
 impl TokenBackend for MemoryBackend {
+    #[cfg(test)]
+    fn supports_saved_players(&self) -> bool { true }
+
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>, TokenStoreError> {
         let mut map = self.inner.lock().unwrap();
         if let Some(slot) = map.get(key) {
