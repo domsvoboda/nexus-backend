@@ -7,6 +7,7 @@ pub mod session;
 mod transaction;
 
 pub use manager::{PASSPORT_STS, TokenManager, AccountRole, AccountIdentitySnapshot, UserTokenSnapshot};
+pub use manager::{SavedPlayerAction, SavedPlayerStatus};
 
 #[cfg(test)]
 mod credential_tests;

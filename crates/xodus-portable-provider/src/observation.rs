@@ -11,6 +11,8 @@ struct Observation {
     _guard: MutationGuard,
 }
 impl TokenBackend for Observation {
+    fn supports_saved_players(&self) -> bool { true }
+
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>, TokenStoreError> {
         self.store.get(key).map_err(map_store_error)
     }
@@ -36,6 +38,11 @@ impl PortableBackend {
     /// Inspect both local account roles without provisioning or writing.
     pub fn observed_users(selection: &super::ProviderSelection, root: std::path::PathBuf) -> Result<(Option<User>, Option<User>), TokenStoreError> {
         Ok(Self::observe(selection, root, TokenManager::account_users)?.unwrap_or_default())
+    }
+
+    /// Metadata-only view of the separate encrypted player vault.
+    pub fn observed_saved_players(selection: &super::ProviderSelection, root: std::path::PathBuf) -> Result<xodus::tokens::SavedPlayerStatus, TokenStoreError> {
+        Ok(Self::observe(selection, root, TokenManager::saved_player_status)?.unwrap_or_default())
     }
 
     /// Capture only the materialized Store session and existing device token.

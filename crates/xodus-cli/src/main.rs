@@ -115,6 +115,19 @@ enum SubCommand {
         #[arg(long)]
         forget: Option<String>,
     },
+    #[command(about = "List, switch to or forget saved Xbox players in the portable profile")]
+    SavedPlayers {
+        #[arg(long)]
+        json: bool,
+        #[arg(long, requires = "scope", conflicts_with_all = ["use_player", "forget"])]
+        enable: bool,
+        #[arg(long = "use", requires = "scope", conflicts_with = "forget")]
+        use_player: Option<String>,
+        #[arg(long, requires = "scope")]
+        forget: Option<String>,
+        #[arg(long)]
+        scope: Option<String>,
+    },
     #[command(about = "Show whether Nexus has a stored Microsoft account")]
     Account {
         #[arg(long, default_value_t = false)]
@@ -487,6 +500,38 @@ async fn run_main() -> ExitCode {
         return print_account(*json, xodus_portable_provider::PortableBackend::observed_users(selection, captured.profile_root.clone()));
     }
 
+    // Both operations are local. A read does not even open a writable
+    // provider, and this command never falls through to the keyring.
+    if let Some(SubCommand::SavedPlayers { json, enable, use_player, forget, scope }) = &args.command {
+        use xodus::tokens::SavedPlayerAction;
+        let Some((selection, captured)) = &portable else {
+            eprintln!("Saved Xbox players require an explicitly selected portable profile.");
+            return ExitCode::FAILURE;
+        };
+        let result = (|| {
+            let observed = xodus_portable_provider::PortableBackend::observed_saved_players(selection, captured.profile_root.clone())?;
+            let action = if *enable { Some(SavedPlayerAction::Enable) }
+                else if let Some(name) = use_player { Some(SavedPlayerAction::Use(name)) }
+                else { forget.as_deref().map(SavedPlayerAction::Forget) };
+            let Some(action) = action else { return Ok(observed); };
+            let expected = scope.as_deref().filter(|s| Some(*s) == observed.scope())
+                .ok_or(xodus::tokens::store::TokenStoreError::SessionChanged)?;
+            let provider::Composition::Portable { tokens, .. } = provider::compose(selection, captured.profile_root.clone())
+                .map_err(|_| xodus::tokens::store::TokenStoreError::SessionChanged)? else {
+                return Err(xodus::tokens::store::TokenStoreError::SessionChanged);
+            };
+            tokens.manage_saved_player(action, expected)
+        })();
+        return match result {
+            Ok(status) => {
+                if *json { println!("{}", serde_json::json!({"schema":1,"players":status})); }
+                else { println!("{}", serde_json::json!(status)); }
+                ExitCode::SUCCESS
+            }
+            Err(error) => { error.report(); ExitCode::FAILURE }
+        };
+    }
+
     #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
     if let Some(SubCommand::StageMsixvc2(options)) = &args.command {
         let Some((selection, captured)) = &portable else {
@@ -648,7 +693,7 @@ async fn run_main() -> ExitCode {
             .await
         }
         SubCommand::Library { json, market, .. } => commands::library::run(&tokens, json, market).await,
-        SubCommand::GameVersion { .. } => ExitCode::FAILURE, // Only admitted by the early portable read arm.
+        SubCommand::GameVersion { .. } | SubCommand::SavedPlayers { .. } => ExitCode::FAILURE, // Early portable-only arms.
         SubCommand::SavedAccounts { json, use_account, forget, enable } => {
             let changed=if enable {tokens.enable_saved_accounts()} else if let Some(name)=use_account {tokens.activate_saved_account(&name)} else if let Some(name)=forget {tokens.forget_saved_account(&name)} else {Ok(())};
             if let Err(error)=changed {error.report();return ExitCode::FAILURE;}
@@ -795,5 +840,19 @@ mod account_cli_tests {
     fn saved_account_retention_is_explicit_and_mutations_are_exclusive(){
         assert!(matches!(CliArgs::try_parse_from(["xodus-cli","saved-accounts","--enable","--json"]).unwrap().command,Some(SubCommand::SavedAccounts{enable:true,..})));
         for args in [vec!["xodus-cli","saved-accounts","--enable","--use","a"],vec!["xodus-cli","saved-accounts","--enable","--forget","a"],vec!["xodus-cli","saved-accounts","--use","a","--forget","a"]]{assert!(CliArgs::try_parse_from(args).is_err());}
+    }
+    #[test]
+    fn saved_player_commands_require_scope_for_every_mutation() {
+        use clap::CommandFactory;
+        let mut cli=CliArgs::command();
+        let mut help=Vec::new();
+        cli.find_subcommand_mut("saved-players").unwrap().write_long_help(&mut help).unwrap();
+        assert!(String::from_utf8(help).unwrap().contains("--scope"));
+        assert!(CliArgs::try_parse_from(["xodus-cli","saved-players","--json"]).is_ok());
+        for flag in ["--enable","--use=player","--forget=player"] {
+            assert!(CliArgs::try_parse_from(["xodus-cli","saved-players",flag]).is_err());
+            assert!(CliArgs::try_parse_from(["xodus-cli","saved-players",flag,"--scope=scope"]).is_ok());
+        }
+        assert!(CliArgs::try_parse_from(["xodus-cli","saved-players","--enable","--forget=player","--scope=scope"]).is_err());
     }
 }

@@ -143,6 +143,47 @@ fn normal_composition_initializes_fresh_nested_profile_and_reopens() {
 }
 
 #[test]
+fn saved_xbox_players_are_encrypted_and_reopen_without_changing_the_store_account() {
+    use xodus::models::{secrets::{LegacyToken, Token, User}, soap::Timestamp};
+    use xodus::tokens::{PASSPORT_STS, SavedPlayerAction};
+    use xodus_portable_provider::compose::{compose, profile_root, Composition};
+    const PLAYER_TICKET: &str = "fixture-exclusive-player-ticket-do-not-use";
+    let scratch = Scratch::new("saved-players");
+    let selection = selection("players");
+    let root = profile_root(&scratch.0, "players").unwrap();
+    assert!(PortableBackend::observed_saved_players(&selection,root.clone()).unwrap().scope().is_none());
+    assert!(!root.exists());
+    let manager = || match compose(&selection,root.clone()).unwrap() {
+        Composition::Portable { tokens, .. }=>tokens,
+        _=>panic!("must never use keyring"),
+    };
+    let tokens=manager();
+    let user=|name:&str| User {puid:format!("puid-{name}"),username:name.into()};
+    let ticket=|value:&str| std::collections::HashMap::from([(PASSPORT_STS.into(),Token::Legacy(LegacyToken{
+        key_name:None,token:value.into(),binary_secret:None,tpm_key:None,
+        lifetime:Timestamp{id:None,created:"2000-01-01T00:00:00Z".into(),expires:"2099-01-01T00:00:00Z".into()},
+    }))]);
+    tokens.save_user_session(user("store"),ticket("fixture-store-ticket")).unwrap();
+    let scope=tokens.saved_player_status().unwrap();
+    tokens.manage_saved_player(SavedPlayerAction::Enable,scope.scope().unwrap()).unwrap();
+    tokens.save_player_session(user("player-a"),ticket(PLAYER_TICKET)).unwrap();
+    tokens.save_player_session(user("player-b"),ticket("fixture-second-ticket")).unwrap();
+    drop(tokens);
+    let observed=PortableBackend::observed_saved_players(&selection,root.clone()).unwrap();
+    assert_eq!(observed.accounts(),["player-a","player-b"]);
+    assert_eq!(observed.store(),Some("store"));
+    assert_eq!(observed.active(),Some("player-b"));
+    for entry in fs::read_dir(root.join("ciphertext")).unwrap() {
+        let path=entry.unwrap().path();
+        assert!(fs::read(path).unwrap().windows(PLAYER_TICKET.len()).all(|bytes| bytes!=PLAYER_TICKET.as_bytes()));
+    }
+    let tokens=manager();
+    tokens.manage_saved_player(SavedPlayerAction::Use("player-a"),observed.scope().unwrap()).unwrap();
+    assert_eq!(tokens.get_license_user().unwrap().username,"store");
+    assert_eq!(tokens.account_users().unwrap().1.unwrap().username,"player-a");
+}
+
+#[test]
 fn marker_claim_waits_for_the_existing_global_guard() {
     let scratch = Scratch::new("marker-guard");
     let store = nexus_portable_credentials::PortableCredentialStore::open(

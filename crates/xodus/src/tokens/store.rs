@@ -5,6 +5,9 @@ impl<T> TokenMutationGuard for T {}
 static PROCESS_WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub trait TokenBackend: Send + Sync {
+    /// Only the portable provider may retain separate Xbox sign-ins.
+    fn supports_saved_players(&self) -> bool { false }
+
     /// Hold across read/merge/write/verification, never across network work.
     /// Persistent backends shared across processes must override this guard.
     fn mutation_lock(&self) -> Result<Box<dyn TokenMutationGuard + '_>, TokenStoreError> {
@@ -48,6 +51,10 @@ pub enum TokenStoreError {
     AccountCapacity,
     #[error("This saved account name belongs to a different Microsoft identity. Forget it explicitly before replacing it.")]
     AccountConflict,
+    #[error("The saved Xbox player has no usable sign-in. Sign in again to continue.")]
+    SavedPlayerSignInRequired,
+    #[error("Storage for saved Xbox players is full. Forget a player before adding another.")]
+    SavedPlayerCapacity,
 }
 
 impl TokenStoreError {
@@ -63,6 +70,8 @@ impl TokenStoreError {
             Self::SessionChanged => "session-changed",
             Self::AccountCapacity => "saved-account-limit",
             Self::AccountConflict => "saved-account-conflict",
+            Self::SavedPlayerSignInRequired => "saved-player-sign-in-required",
+            Self::SavedPlayerCapacity => "saved-player-limit",
         }
     }
     pub fn report(&self) {
