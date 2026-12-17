@@ -53,6 +53,18 @@ count marks a partial result. Invalid rows, conflicting records and their
 dependent licenses are omitted without granting access. Invalid envelopes,
 authentication, pagination and transport errors still fail the whole request.
 
+Store and install checks can pass `--product-ids ID,ID` (up to 32 products).
+The backend asks Microsoft's account-scoped bulk endpoint about requested IDs
+missing from the normal feed. An unavailable bulk endpoint adds no records;
+existing or rejected feed entries are not replaced. Without either enrichment
+option, library behavior is unchanged.
+
+My Library can pass `--include-pc-game-pass` instead of `--product-ids`.
+For an active PC Game Pass or Ultimate plan it discovers candidates from the
+public All PC Games collection, then verifies only missing IDs with the same
+account-scoped bulk endpoint. Catalog membership alone never grants access.
+If the optional lookup fails, the normal entitlement feed remains available.
+
 Library stderr may emit `NEXUS_LIBRARY_DIAGNOSTIC_V1 STAGE HTTP_STATUS COUNT`.
 Stages are fixed codes; zero means no HTTP status is available. No response
 bodies, account identifiers or credentials are included. The launcher records

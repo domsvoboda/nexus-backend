@@ -1,14 +1,39 @@
 //! Read-only Store entitlements. No interactive auth, provisioning, or cloud writes.
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+use futures_util::{stream, StreamExt};
 use serde_json::{Value, json};
-use std::{collections::{BTreeMap, HashMap, HashSet, VecDeque}, process::ExitCode, time::Duration};
+use std::{collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque}, process::ExitCode, time::Duration};
+use tokio::time::Instant;
 use xodus::tokens::TokenManager;
+
+const MAX_TARGETS: usize = 32;
+const TIMEOUT: Duration = Duration::from_secs(45);
+const PC_COLLECTION: &str = "fdd9e2a7-0fee-49f6-ad69-4354098401ff";
+
+#[derive(Clone, Copy)]
+pub enum Scope<'a> {
+    Products(&'a [String]),
+    PcGamePass,
+}
+
+impl<'a> Scope<'a> {
+    pub fn new(ids: &'a [String], include_pc_game_pass: bool) -> Self {
+        if include_pc_game_pass { Self::PcGamePass } else { Self::Products(ids) }
+    }
+    fn within_bounds(self) -> bool {
+        !matches!(self, Self::Products(ids) if ids.len() > MAX_TARGETS)
+    }
+}
 
 fn product_id(id: &str) -> bool {
     id.len() == 12
         && id
             .bytes()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+pub fn parse_product_id(id: &str) -> Result<String, &'static str> {
+    product_id(id).then(|| id.to_owned()).ok_or("Expected a Store product ID")
 }
 
 fn entry(id: &str, item: &Value) -> Result<Value, &'static str> {
@@ -92,6 +117,20 @@ impl Entitlements {
             }
         }
     }
+
+    fn merge_bulk(&mut self, mut extra: Self) {
+        if self.total + extra.total > 10_000 {
+            diagnostic("entitlement-count", 0, 0);
+            return;
+        }
+        // A bad supplemental row cannot quarantine an original feed row.
+        // Original rejected parents still disqualify supplemental children.
+        extra.rejected.extend(self.rejected.iter().cloned());
+        extra.finish();
+        self.entries.extend(extra.entries);
+        self.skipped += extra.skipped;
+        for (stage, count) in extra.reasons { *self.reasons.entry(stage).or_default() += count; }
+    }
 }
 
 fn diagnostic(stage: &'static str, status: u16, count: usize) {
@@ -99,19 +138,19 @@ fn diagnostic(stage: &'static str, status: u16, count: usize) {
     eprintln!("NEXUS_LIBRARY_DIAGNOSTIC_V1 {stage} {status} {count}");
 }
 
-async fn query(tokens: &TokenManager, market: &str) -> Result<Value, &'static str> {
+async fn query(tokens: &TokenManager, market: &str, scope: Scope<'_>, deadline: Instant) -> Result<Value, &'static str> {
     if market.len() != 2 || !market.bytes().all(|b| b.is_ascii_uppercase()) {
         return Err("market");
     }
     let account = tokens.get_license_user().map_err(|_| "stored-account")?.username;
     let (client, ticket, snapshot) = super::subscription::store_session(tokens, &account).await?;
-    read_pages(&client, &ticket, &account, market, || {
+    read_pages(&client, &ticket, &account, market, scope, deadline, || {
         tokens.validate_user_token_snapshot(&snapshot).map_err(|_|"account-changed")
     }).await
 }
 
 async fn read_pages(client: &reqwest::Client, ticket: &str, account: &str, market: &str,
-    check_session: impl FnOnce() -> Result<(), &'static str>,
+    scope: Scope<'_>, deadline: Instant, check_session: impl Fn() -> Result<(), &'static str>,
 ) -> Result<Value, &'static str> {
     let mut all = Entitlements::default();
     let mut continuation: Option<String> = None;
@@ -168,6 +207,16 @@ async fn read_pages(client: &reqwest::Client, ticket: &str, account: &str, marke
         if continuation.is_none() {
             check_session()?;
             all.finish();
+            let window = Duration::from_secs(if matches!(scope, Scope::PcGamePass) { 8 } else { 4 });
+            let until = (deadline - Duration::from_secs(1)).min(Instant::now() + window);
+            if Instant::now() < until && !matches!(scope, Scope::Products(ids) if ids.is_empty()) {
+                match tokio::time::timeout_at(until, enrich(&all, client, ticket, market, scope, &check_session)).await {
+                    Ok(Ok(extra)) => all.merge_bulk(extra),
+                    Ok(Err(stage)) => diagnostic(stage, 0, 0),
+                    Err(_) => diagnostic("entitlements-bulk-timeout", 0, 0),
+                }
+                check_session()?;
+            }
             for (reason, count) in &all.reasons { diagnostic(reason, 0, *count); }
             diagnostic(if all.skipped > 0 { "partial" } else { "complete" }, 0, all.skipped);
             return Ok(json!({"schema":1,"account":account,"market":market,
@@ -176,6 +225,97 @@ async fn read_pages(client: &reqwest::Client, ticket: &str, account: &str, marke
         }
     }
     Err("entitlements-pagination")
+}
+
+async fn enrich(all: &Entitlements, client: &reqwest::Client, ticket: &str, market: &str,
+    scope: Scope<'_>, check_session: impl Fn() -> Result<(), &'static str>,
+) -> Result<Entitlements, &'static str> {
+    let catalogue;
+    let ids = match scope {
+        Scope::Products(ids) => ids,
+        Scope::PcGamePass => {
+            let (membership, _) = match super::subscription::read_membership(client, ticket, &check_session).await {
+                Err("membership-unverified") => return Ok(Entitlements::default()),
+                result => result?,
+            };
+            let Some(context) = pc_catalog_context(&membership) else { return Ok(Entitlements::default()) };
+            catalogue = read_pc_catalog(client, market, context).await?;
+            &catalogue
+        }
+    };
+    check_session()?;
+    let missing: Vec<_> = missing_products(all, ids).into_iter().collect();
+    let requests = stream::iter(missing.chunks(MAX_TARGETS)).map(|batch| async move {
+        let ids = batch.iter().copied().collect();
+        let reply = read_bulk(client, ticket, market, &ids).await;
+        (ids, reply)
+    }).buffer_unordered(3);
+    futures_util::pin_mut!(requests);
+    let mut extra = Entitlements::default();
+    while let Some((ids, result)) = requests.next().await {
+        match result.and_then(|reply| add_bulk(&mut extra, &ids, &reply)) {
+            Ok(()) => (),
+            Err(stage) => diagnostic(stage, 0, 0),
+        }
+    }
+    Ok(extra)
+}
+
+fn pc_catalog_context(membership: &Value) -> Option<&'static str> {
+    let ids = membership["productIds"].as_array()?;
+    [("CFQ7TTC0KHS0", "cfq7ttc0khs0"), ("CFQ7TTC0KGQ8", "cfq7ttc0kgq8")]
+        .into_iter().find(|(plan, _)| ids.iter().any(|id| id == plan)).map(|(_, context)| context)
+}
+
+async fn read_pc_catalog(client: &reqwest::Client, market: &str, context: &str) -> Result<Vec<String>, &'static str> {
+    // The catalog discovers candidate IDs only. Never send it the Store ticket.
+    let url = format!("https://catalog.gamepass.com/sigls/v3?id={PC_COLLECTION}&market={market}&language=en-US&platformContext=pc&subscriptionContext={context}");
+    let response = client.get(url).header("Accept", "application/json").send().await
+        .and_then(reqwest::Response::error_for_status).map_err(|_| "pc-catalog-request")?;
+    let value = read_bounded_json(response).await.map_err(|_| "pc-catalog-body")?;
+    pc_catalog_ids(&value).ok_or("pc-catalog-shape")
+}
+
+fn pc_catalog_ids(value: &Value) -> Option<Vec<String>> {
+    let (header, entries) = value.as_array()?.split_first()?;
+    if header["siglId"] != PC_COLLECTION || entries.len() > 1000 { return None; }
+    entries.iter().map(|row| row["id"].as_str().filter(|id| product_id(id)).map(str::to_owned)).collect()
+}
+
+fn missing_products<'a>(all: &Entitlements, ids: &'a [String]) -> BTreeSet<&'a str> {
+    ids.iter().map(String::as_str)
+        .filter(|id| !all.entries.contains_key(*id) && !all.rejected.contains(*id))
+        .collect()
+}
+
+fn add_bulk(extra: &mut Entitlements, missing: &BTreeSet<&str>, reply: &Value) -> Result<(), &'static str> {
+    let rows = reply["entitlements"].as_object().ok_or("entitlements-bulk-shape")?;
+    let scoped: serde_json::Map<String, Value> = missing.iter().filter_map(|&id| {
+        Some((id.to_owned(), rows.get(id)?.clone()))
+    }).collect();
+    extra.add(&json!({"entitlements": scoped}))
+}
+
+async fn read_bulk(client: &reqwest::Client, ticket: &str, market: &str, ids: &BTreeSet<&str>) -> Result<Value, &'static str> {
+    let cv = format!("{}.0", STANDARD_NO_PAD.encode(uuid::Uuid::new_v4().as_bytes()));
+    let url = format!("https://beige.xboxservices.com/PCGAFD/entitlements/bulk?market={market}&language=en-US&appVersion=2701.1001.36.0&fetchOnCacheMiss=false");
+    let response = client.post(url)
+        .header("Authorization", ticket)
+        .header("X-MS-API-Version", "1.1")
+        .header("MS-CV", cv)
+        .json(&json!({"productIds": ids}))
+        .send().await.map_err(|_| "entitlements-bulk-request")?
+        .error_for_status().map_err(|_| "entitlements-bulk-http")?;
+    read_bounded_json(response).await
+}
+
+async fn read_bounded_json(mut response: reqwest::Response) -> Result<Value, &'static str> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| "entitlements-bulk-read")? {
+        if bytes.len() + chunk.len() > 262_144 { return Err("entitlements-bulk-size"); }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| "entitlements-bulk-json")
 }
 
 /// Local opaque generation only. No account names, tokens or access claims.
@@ -193,17 +333,17 @@ pub fn binding(selection: &crate::provider::ProviderSelection, root: &std::path:
 /// No profile creation, account migration, device renewal or keyring fallback.
 /// In the ordinary path `query` can do those local writes under Core's lease.
 pub async fn run_read_only(selection: &crate::provider::ProviderSelection, root: &std::path::Path,
-    json_output: bool, market: String,
+    json_output: bool, market: String, scope: Scope<'_>,
 ) -> ExitCode {
     use xodus::models::secrets::Token;
     use xodus::tokens::session::{state, State};
     use xodus_portable_provider::PortableBackend;
     let market = market.to_ascii_uppercase();
-    if !json_output || market.len() != 2 || !market.bytes().all(|b| b.is_ascii_uppercase()) {
+    if !json_output || !scope.within_bounds() || market.len() != 2 || !market.bytes().all(|b| b.is_ascii_uppercase()) {
         return ExitCode::FAILURE;
     }
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
-    let check_time = || (tokio::time::Instant::now() < deadline).then_some(()).ok_or("timeout");
+    let deadline = Instant::now() + TIMEOUT;
+    let check_time = || (Instant::now() < deadline).then_some(()).ok_or("timeout");
     let result = tokio::time::timeout_at(deadline, async {
         let (snapshot, device) = PortableBackend::observe_store_session(selection, root.into()).map_err(|_| "stored-account")?;
         check_time()?;
@@ -229,7 +369,7 @@ pub async fn run_read_only(selection: &crate::provider::ProviderSelection, root:
         let (Token::Legacy(device), Token::Legacy(user)) = (device, user) else { return Err("session-token-type"); };
         let client = super::subscription::store_http_client()?;
         let ticket = super::subscription::exchange_store_ticket(&client, account, device, user, &check_session).await?;
-        let mut page = read_pages(&client, &ticket, account, &market, check_session).await?;
+        let mut page = read_pages(&client, &ticket, account, &market, scope, deadline, check_session).await?;
         page["storeBinding"] = snapshot.cache_binding().into();
         Ok(page)
     }).await;
@@ -241,14 +381,15 @@ pub async fn run_read_only(selection: &crate::provider::ProviderSelection, root:
     }
 }
 
-pub async fn run(tokens: &TokenManager, json_output: bool, market: String) -> ExitCode {
-    if !json_output {
+pub async fn run(tokens: &TokenManager, json_output: bool, market: String, scope: Scope<'_>) -> ExitCode {
+    if !json_output || !scope.within_bounds() {
         eprintln!("Use library --json for the Nexus entitlement protocol.");
         return ExitCode::FAILURE;
     }
-    match tokio::time::timeout(
-        Duration::from_secs(45),
-        query(tokens, &market.to_ascii_uppercase()),
+    let deadline = Instant::now() + TIMEOUT;
+    match tokio::time::timeout_at(
+        deadline,
+        query(tokens, &market.to_ascii_uppercase(), scope, deadline),
     )
     .await
     {
@@ -277,6 +418,74 @@ mod tests {
     const C: &str = "9CCCCCCCCCCC";
     fn valid() -> Value {
         json!({"status":"Active","isTrial":false,"sharingSource":"None","endDate":"2099-01-01T00:00:00Z"})
+    }
+
+    #[test]
+    fn pc_catalog_is_only_a_candidate_list_for_the_bulk_check() {
+        assert_eq!(pc_catalog_context(&json!({"productIds":["CFQ7TTC0KGQ8"]})), Some("cfq7ttc0kgq8"));
+        assert_eq!(pc_catalog_context(&json!({"productIds":["CFQ7TTC0KGQ8","CFQ7TTC0KHS0"]})), Some("cfq7ttc0khs0"));
+        assert_eq!(pc_catalog_context(&json!({"productIds":["CFQ7TTC0K6L8"]})), None);
+        assert!(pc_catalog_ids(&json!([{"siglId":"other"},{"id":B}])).is_none());
+        assert!(pc_catalog_ids(&json!([{"siglId":PC_COLLECTION},{"id":"invalid"}])).is_none());
+
+        let products = pc_catalog_ids(&json!([{"siglId":PC_COLLECTION},{"id":A},{"id":B},{"id":C}])).unwrap();
+        let mut feed = Entitlements::default();
+        feed.add(&json!({"entitlements":{(A):valid()}})).unwrap();
+        let missing = missing_products(&feed, &products);
+        assert_eq!(missing, [B,C].into_iter().collect());
+        assert_eq!(feed.entries.len(), 1);
+        let mut confirmed = valid();
+        confirmed["satisfiedByProductId"] = "CFQ7TTC0KGQ8".into();
+        let mut extra = Entitlements::default();
+        add_bulk(&mut extra, &missing, &json!({"entitlements":{(B):confirmed}})).unwrap();
+        feed.merge_bulk(extra);
+        assert_eq!(feed.entries.keys().map(String::as_str).collect::<Vec<_>>(), vec![A,B]);
+    }
+
+    #[test]
+    fn malformed_bulk_parents_do_not_quarantine_existing_feed_rows() {
+        let omitted = "9DDDDDDDDDDD";
+        let mut feed = Entitlements::default();
+        let mut child = valid();
+        child["satisfiedByProductId"] = B.into();
+        feed.add(&json!({"entitlements":{(A):child,(omitted):null}})).unwrap();
+        feed.finish();
+        let ids = [B,C].map(str::to_owned);
+        let missing = missing_products(&feed, &ids);
+        let mut extra = Entitlements::default();
+        child["satisfiedByProductId"] = omitted.into();
+        add_bulk(&mut extra, &missing, &json!({"entitlements":{(B):null,(C):child}})).unwrap();
+        feed.merge_bulk(extra);
+        assert_eq!(feed.entries.keys().map(String::as_str).collect::<Vec<_>>(), vec![A]);
+    }
+
+    #[test]
+    fn bulk_checks_only_missing_requested_products() {
+        let omitted = "9DDDDDDDDDDD";
+        let extra = "9EEEEEEEEEEE";
+        let ids = [A, B, C, omitted, C].map(str::to_owned);
+        let mut feed = Entitlements::default();
+        feed.add(&json!({"entitlements":{(A):valid(),(B):null}})).unwrap();
+        feed.finish();
+        let missing = missing_products(&feed, &ids);
+        assert_eq!(missing, [C, omitted].into_iter().collect());
+
+        let mut gamepass = valid();
+        gamepass["satisfiedByProductId"] = "CFQ7TTC0KGQ8".into();
+        gamepass["recurrenceSkuId"] = "not-output".into();
+        let mut conflicting = valid();
+        conflicting["status"] = "Inactive".into();
+        let mut supplemental = Entitlements::default();
+        add_bulk(&mut supplemental, &missing, &json!({"entitlements":{
+            (A):conflicting, (B):valid(), (C):gamepass, (extra):valid()
+        }})).unwrap();
+        assert!(add_bulk(&mut supplemental, &missing, &json!({"entitlements":[]})).is_err());
+        feed.merge_bulk(supplemental);
+        assert_eq!(feed.entries.keys().map(String::as_str).collect::<Vec<_>>(), vec![A, C]);
+        assert_eq!(feed.entries[A]["status"], "Active");
+        assert_eq!(feed.entries[C]["satisfiedByProductId"], "CFQ7TTC0KGQ8");
+        assert!(feed.entries[C].get("recurrenceSkuId").is_none());
+        assert_eq!(feed.entries.len(), 2);
     }
 
     #[test]
