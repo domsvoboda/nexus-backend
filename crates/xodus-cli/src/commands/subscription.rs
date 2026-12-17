@@ -174,6 +174,12 @@ fn valid_store_ticket(ticket: String) -> Option<String> {
 
 async fn query(tokens: &TokenManager, account: &str) -> Result<(Value, i64), &'static str> {
     let (client, ticket, snapshot) = store_session(tokens, account).await?;
+    read_membership(&client, &ticket, || tokens.validate_user_token_snapshot(&snapshot).map_err(|_|"account-changed")).await
+}
+
+pub(super) async fn read_membership(client: &reqwest::Client, ticket: &str,
+    check_session: impl FnOnce() -> Result<(), &'static str>,
+) -> Result<(Value, i64), &'static str> {
     let cv = format!(
         "{}.0",
         STANDARD_NO_PAD.encode(uuid::Uuid::new_v4().as_bytes())
@@ -201,7 +207,7 @@ async fn query(tokens: &TokenManager, account: &str) -> Result<(Value, i64), &'s
         }
         bytes.extend_from_slice(&chunk);
     }
-    tokens.validate_user_token_snapshot(&snapshot).map_err(|_|"account-changed")?;
+    check_session()?;
     let body: Value = serde_json::from_slice(&bytes).map_err(|_| "membership-json")?;
     summary(&body, chrono::Utc::now().timestamp())
 }
