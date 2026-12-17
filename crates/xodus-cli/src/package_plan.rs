@@ -124,6 +124,12 @@ fn inspect(product: &Value, id: &str) -> Result<(Vec<Choice>, Vec<String>), Stri
     Ok((choices.into_values().collect(), children))
 }
 
+/// The members a product's own metadata declares, exactly as resolution
+/// follows them: none when the product has its own PC packages.
+pub(crate) fn bundled(product: &Value, id: &str) -> Result<Vec<String>, String> {
+    inspect(product, id).map(|(_, children)| children)
+}
+
 pub fn from_products(root: &str, products: &BTreeMap<String, Value>) -> Result<Plan, String> {
     fn walk(id: &str, products: &BTreeMap<String, Value>, path: &mut HashSet<String>, seen: &mut HashSet<String>, choices: &mut BTreeMap<String, Choice>, depth: usize) -> Result<(), String> {
         if depth > MAX_DEPTH || path.contains(id) { return Err("Circular or excessively deep Store bundle".into()); }
