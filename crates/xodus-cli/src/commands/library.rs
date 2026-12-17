@@ -4,6 +4,9 @@ use serde_json::{Value, json};
 use std::{collections::{BTreeMap, HashMap, HashSet, VecDeque}, process::ExitCode, time::Duration};
 use xodus::tokens::TokenManager;
 
+#[path = "library_catalog.rs"]
+mod catalog;
+
 fn product_id(id: &str) -> bool {
     id.len() == 12
         && id
@@ -168,6 +171,12 @@ async fn read_pages(client: &reqwest::Client, ticket: &str, account: &str, marke
         if continuation.is_none() {
             check_session()?;
             all.finish();
+            // Public catalog evidence fills only a complete absence; see catalog.
+            match catalog::fill(client, market, &mut all.entries, &all.rejected).await {
+                Ok(0) => {}
+                Ok(count) => diagnostic("catalog-entitlements", 0, count),
+                Err(stage) => diagnostic(stage, 0, 0),
+            }
             for (reason, count) in &all.reasons { diagnostic(reason, 0, *count); }
             diagnostic(if all.skipped > 0 { "partial" } else { "complete" }, 0, all.skipped);
             return Ok(json!({"schema":1,"account":account,"market":market,

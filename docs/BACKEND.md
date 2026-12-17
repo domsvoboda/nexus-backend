@@ -53,6 +53,20 @@ count marks a partial result. Invalid rows, conflicting records and their
 dependent licenses are omitted without granting access. Invalid envelopes,
 authentication, pagination and transport errors still fail the whole request.
 
+Microsoft's entitlement feed can omit a game that PC Game Pass includes;
+Microsoft Flight Simulator 2024 is the known case. When the verified feed shows
+a current PC Game Pass or Ultimate plan, the library also reads the public PC
+Game Pass "All PC Games" catalog for the same market, which Ultimate includes.
+A catalog title with no row of its own, valid or quarantined, that resolves to
+exactly one installable PC game (the title itself, or the only game an edition
+wraps) gets an ordinary Game Pass row for that game under the current plan,
+with the plan's end date. Products with any row of their own and wrappers that
+bring add-ons are left alone. This takes one catalog request and at most two
+public Store metadata requests, without account data. A catalog or Store
+metadata failure, a 10-second timeout or more than 16 omitted titles adds
+nothing and never fails the request; the `catalog-entitlements` stage counts
+filled rows. The content license at install and launch stays authoritative.
+
 Library stderr may emit `NEXUS_LIBRARY_DIAGNOSTIC_V1 STAGE HTTP_STATUS COUNT`.
 Stages are fixed codes; zero means no HTTP status is available. No response
 bodies, account identifiers or credentials are included. The launcher records

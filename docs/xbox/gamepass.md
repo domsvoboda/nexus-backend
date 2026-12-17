@@ -5,6 +5,17 @@ GET https://catalog.gamepass.com/pcsubscriptions?market={MARKET}&language={LANGU
 ```
 Tons of IDs relations and capabilities, like whether XCloud is included in the offer
 
+## PC Game Pass catalog
+
+```
+GET https://catalog.gamepass.com/sigls/v3?id={SIGL_ID}&language={LANGUAGE}&market={MARKET}&platformContext=pc&subscriptionContext={PLAN}
+```
+Public, no authentication. `fdd9e2a7-0fee-49f6-ad69-4354098401ff` is "All PC Games". The response is a JSON array:
+a header object (`siglId`, `title`, `description`, `requiresShuffling`, `imageUrl`), then one `{"id": "<Store product ID>"}`
+per title. `PLAN` is a lowercase plan ID. The Ultimate list (`cfq7ttc0khs0`) is a superset of the PC Game Pass list
+(`cfq7ttc0kgq8`): in December 2026 it added about 30 Ubisoft titles with no Store packages. `library --json` reads the
+PC Game Pass list for either plan to fill titles that the entitlement feed omits (see BACKEND.md).
+
 ## PC PackageFamilyNames
 
 ```
