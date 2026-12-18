@@ -398,6 +398,57 @@ fn real_fuse_projection_lifecycle() {
 }
 
 #[test]
+fn real_fuse_keeps_128_views_live_and_reuses_a_closed_slot() {
+    if !fatal_if_unavailable("real_fuse_keeps_128_views_live_and_reuses_a_closed_slot") {
+        return;
+    }
+    let fixture = Fixture::new("capacity");
+    let source = fixture.root.join("pack.bin");
+    std::fs::write(&source, b"dlc").unwrap();
+    let (mut helper, port) = Helper::start_tcp(&fixture, LOOPBACK_KEY);
+    let open = |index: usize, expected: u8| {
+        let mut stream = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        stream.write_all(LOOPBACK_KEY.as_bytes()).unwrap();
+        let request = encode(
+            fixture.root.to_str().unwrap(),
+            &format!("{index:032x}"),
+            &[("pack.bin", "pack.bin", 3)],
+        );
+        stream.write_all(&request).unwrap();
+        let mut reply = [255];
+        stream.read_exact(&mut reply).unwrap();
+        assert_eq!(reply, [expected], "projection {index}");
+        stream
+    };
+
+    let mut streams: Vec<_> = (0..128).map(|index| open(index, 0)).collect();
+    assert_eq!(fixture.views().len(), 128);
+    drop(open(128, 1));
+    for path in fixture.views() {
+        assert!(path.join("pack.bin").is_symlink());
+        assert_eq!(std::fs::read(path.join("pack.bin")).unwrap(), b"dlc");
+    }
+
+    let mut closed = streams.pop().unwrap();
+    closed.shutdown(std::net::Shutdown::Write).unwrap();
+    assert_eq!(closed.read(&mut [0]).unwrap(), 0);
+    streams.push(open(128, 0));
+    assert_eq!(fixture.views().len(), 128);
+
+    // Close views one at a time, as the SDK does when it waits for retirement.
+    for mut stream in streams {
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+        assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+    }
+    drop(helper.child.stdin.take());
+    assert!(helper.wait_for_exit().success());
+    assert!(fixture.views().is_empty());
+    assert!(!fixture.workspace.join(".dlc-assets").exists());
+    assert_eq!(std::fs::read(source).unwrap(), b"dlc");
+}
+
+#[test]
 fn symlinked_source_falls_back_to_a_copy() {
     if !fatal_if_unavailable("symlinked_source_falls_back_to_a_copy") {
         return;

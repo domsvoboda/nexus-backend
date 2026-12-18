@@ -44,7 +44,14 @@ use crate::watchdog::UnmountWatchdog;
 const FUSE_SUPER_MAGIC: u64 = 0x6573_5546;
 
 /// Upper bound for simultaneously mounted views in one helper.
-const MAX_LIVE_VIEWS: usize = 8;
+const MAX_LIVE_VIEWS: usize = 128;
+const MAX_PREPARATIONS: usize = 8;
+/// Leave time for actual preparation within the SDK's five-second request window.
+const MAX_PREPARATION_WAIT: Duration = Duration::from_secs(2);
+/// Allow for listener, FUSE, trusted roots, transient opens, and queued connections.
+const BASE_FD_HEADROOM: usize = 128;
+/// Each published view keeps its control socket and a directory anchor open.
+const FDS_PER_VIEW: usize = 2;
 
 /// Callback invoked exactly once, after the FUSE filesystem and the control listener are
 /// ready and before the first request is accepted.
@@ -125,8 +132,8 @@ pub fn run(options: Options) -> Result<Report> {
 
     // SAFETY: called before any thread is started; only affects files created afterwards.
     unsafe { libc::umask(0o077) };
-    raise_nofile_limit(limits.max_pinned_fds.saturating_add(128));
-    limits.max_pinned_fds = effective_pinned_cap(limits.max_pinned_fds);
+    let (live_views, pinned_cap) = projection_capacity(limits.max_pinned_fds);
+    limits.max_pinned_fds = pinned_cap;
 
     if let Some(key) = &loopback_key {
         if !protocol::is_valid_loopback_key(key) {
@@ -176,6 +183,7 @@ pub fn run(options: Options) -> Result<Report> {
         watchdog,
         loopback_key,
         fd_budget,
+        live_views,
         ready.take(),
     );
 
@@ -204,6 +212,7 @@ fn run_session(
     watchdog: bool,
     loopback_key: Option<[u8; protocol::LOOPBACK_KEY_LEN]>,
     fd_budget: Arc<crate::pin::FdBudget>,
+    live_views: usize,
     ready: Option<ReadyHook>,
 ) -> Result<Report> {
     // Fail closed: without the watchdog an abnormal helper death would leave a stale
@@ -236,6 +245,7 @@ fn run_session(
         parent_eof,
         loopback_key,
         fd_budget,
+        live_views,
         ready,
     )
 }
@@ -258,9 +268,10 @@ fn serve(
     parent_eof: bool,
     loopback_key: Option<[u8; protocol::LOOPBACK_KEY_LEN]>,
     fd_budget: Arc<crate::pin::FdBudget>,
+    live_views: usize,
     mut ready: Option<ReadyHook>,
 ) -> Result<Report> {
-    let activity = Arc::new(Activity::default());
+    let activity = Arc::new(Activity::new(live_views));
     let ctx = Arc::new(Ctx {
         workspace,
         filesystem,
@@ -413,7 +424,8 @@ impl Drop for ConnectionSlot {
 
 fn handle_connection(mut stream: ControlStream, ctx: &Ctx) -> Result<()> {
     set_read_timeout(stream.as_raw_fd(), Some(ctx.limits.handshake_timeout))?;
-    let deadline = Instant::now() + ctx.limits.handshake_timeout;
+    let started = Instant::now();
+    let deadline = started + ctx.limits.handshake_timeout;
 
     // Loopback transport: the key is consumed before any request byte reaches the parser.
     // A mismatch closes the connection without a reply, so it cannot be used as an oracle
@@ -430,6 +442,15 @@ fn handle_connection(mut stream: ControlStream, ctx: &Ctx) -> Result<()> {
         }
     }
 
+    // Queue before parsing the potentially large request, but only after authentication.
+    // The slot is released on any fallback or immediately after a view is published.
+    let preparation_deadline = started + ctx.limits.handshake_timeout.min(MAX_PREPARATION_WAIT);
+    let Some(preparation) = ctx.activity.begin_preparation(preparation_deadline) else {
+        diag::note("refusing projection: timed out waiting for a preparation slot");
+        let _ = protocol_reply(&mut stream, false);
+        ctx.fallbacks.fetch_add(1, Ordering::Relaxed);
+        return Ok(());
+    };
     let request = match protocol::read_request(&mut stream, &ctx.limits, deadline) {
         Ok(request) => request,
         Err(err) => {
@@ -452,7 +473,7 @@ fn handle_connection(mut stream: ControlStream, ctx: &Ctx) -> Result<()> {
         ctx.fallbacks.fetch_add(1, Ordering::Relaxed);
         return Ok(());
     }
-    let _view_slot = ViewSlot {
+    let view_slot = ViewSlot {
         activity: &ctx.activity,
     };
 
@@ -489,6 +510,7 @@ fn handle_connection(mut stream: ControlStream, ctx: &Ctx) -> Result<()> {
         return Err(err);
     }
     ctx.projected.fetch_add(1, Ordering::Relaxed);
+    drop(preparation);
     // From here on the stream is a lifetime channel only: no further request is read.
     let _ = set_read_timeout(stream.as_raw_fd(), None);
 
@@ -503,6 +525,9 @@ fn handle_connection(mut stream: ControlStream, ctx: &Ctx) -> Result<()> {
             published.path.display()
         ));
     }
+    drop(published);
+    drop(pinned);
+    drop(view_slot);
     drop(stream);
     diag::debug(format!(
         "projection view ended; {} pinned descriptors remain budgeted",
@@ -650,18 +675,28 @@ fn raise_nofile_limit(want: usize) {
     }
 }
 
-fn effective_pinned_cap(configured: usize) -> usize {
+fn projection_capacity(configured: usize) -> (usize, usize) {
+    raise_nofile_limit(configured.saturating_add(BASE_FD_HEADROOM + FDS_PER_VIEW * MAX_LIVE_VIEWS));
     let mut limit = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
     };
     // SAFETY: `limit` is a valid output buffer.
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
-        return configured;
+        return (MAX_PREPARATIONS, configured);
     }
-    let headroom = 128usize;
-    let available = (limit.rlim_cur as usize).saturating_sub(headroom);
-    configured.min(available).max(1)
+    capacity_for_nofile(limit.rlim_cur as usize, configured)
+}
+
+fn capacity_for_nofile(nofile: usize, configured: usize) -> (usize, usize) {
+    let available = nofile.saturating_sub(BASE_FD_HEADROOM);
+    // On constrained hosts, leave at least half the available descriptors for
+    // payload rather than spending the whole budget on view management.
+    let live_views = (available / (2 * FDS_PER_VIEW)).clamp(1, MAX_LIVE_VIEWS);
+    let pinned_cap = configured
+        .min(available.saturating_sub(FDS_PER_VIEW * live_views))
+        .max(1);
+    (live_views, pinned_cap)
 }
 
 fn resolve_fusermount() -> Result<PathBuf> {
@@ -724,23 +759,35 @@ fn validate_fusermount(path: PathBuf) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Per-request accounting used to keep the helper alive while views are open.
-#[derive(Default)]
+/// Separate accounting for temporary work and the lifetime of published views.
 struct Activity {
+    max_live_views: usize,
     state: Mutex<Counts>,
     changed: Condvar,
+    preparation_available: Condvar,
 }
 
 #[derive(Default, Clone, Copy)]
 struct Counts {
     connections: usize,
     views: usize,
+    preparations: usize,
 }
 
 impl Activity {
+    fn new(max_live_views: usize) -> Self {
+        Self {
+            max_live_views,
+            state: Mutex::new(Counts::default()),
+            changed: Condvar::new(),
+            preparation_available: Condvar::new(),
+        }
+    }
+
     fn try_begin_connection(&self) -> bool {
         let mut state = self.state.lock().expect("activity lock");
-        if state.connections >= MAX_LIVE_VIEWS * 2 {
+        // Allow a bounded amount of extra traffic even if all live slots are occupied.
+        if state.connections >= self.max_live_views + MAX_PREPARATIONS {
             return false;
         }
         state.connections += 1;
@@ -758,7 +805,7 @@ impl Activity {
 
     fn try_begin_view(&self) -> bool {
         let mut state = self.state.lock().expect("activity lock");
-        if state.views >= MAX_LIVE_VIEWS {
+        if state.views >= self.max_live_views {
             return false;
         }
         state.views += 1;
@@ -772,6 +819,21 @@ impl Activity {
         state.views = state.views.saturating_sub(1);
         drop(state);
         self.changed.notify_all();
+    }
+
+    fn begin_preparation(&self, deadline: Instant) -> Option<PreparationSlot<'_>> {
+        let mut state = self.state.lock().expect("activity lock");
+        loop {
+            let remaining = deadline.checked_duration_since(Instant::now())?;
+            if state.preparations < MAX_PREPARATIONS {
+                state.preparations += 1;
+                return Some(PreparationSlot(self));
+            }
+            (state, _) = self
+                .preparation_available
+                .wait_timeout(state, remaining)
+                .expect("activity wait");
+        }
     }
 
     fn busy(&self) -> bool {
@@ -788,6 +850,15 @@ impl Activity {
     }
 }
 
+struct PreparationSlot<'a>(&'a Activity);
+
+impl Drop for PreparationSlot<'_> {
+    fn drop(&mut self) {
+        self.0.state.lock().expect("activity lock").preparations -= 1;
+        self.0.preparation_available.notify_one();
+    }
+}
+
 /// RAII view count (decrements even when the request path bails out).
 struct ViewSlot<'a> {
     activity: &'a Activity,
@@ -796,6 +867,62 @@ struct ViewSlot<'a> {
 impl Drop for ViewSlot<'_> {
     fn drop(&mut self) {
         self.activity.end_view();
+    }
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::*;
+
+    #[test]
+    fn descriptor_headroom_scales_without_raising_the_payload_budget() {
+        assert_eq!(capacity_for_nofile(4480, 4096), (128, 4096));
+        assert_eq!(capacity_for_nofile(1024, 4096), (128, 640));
+        assert_eq!(capacity_for_nofile(256, 4096), (32, 64));
+        assert_eq!(capacity_for_nofile(64, 4096), (1, 1));
+        assert_eq!(capacity_for_nofile(4480, 12), (128, 12));
+    }
+
+    #[test]
+    fn preparations_reuse_slots_while_128_views_stay_live() {
+        let activity = Activity::new(MAX_LIVE_VIEWS);
+        let mut views = Vec::new();
+        for _ in 0..128 {
+            assert!(activity.try_begin_connection());
+            let preparation = activity.begin_preparation(Instant::now() + Duration::from_secs(1)).unwrap();
+            assert!(activity.try_begin_view());
+            views.push(ViewSlot { activity: &activity });
+            drop(preparation);
+        }
+        assert!(!activity.try_begin_view());
+        for _ in 0..8 {
+            assert!(activity.try_begin_connection());
+        }
+        assert!(!activity.try_begin_connection());
+        views.pop();
+        activity.end_connection();
+        assert!(activity.try_begin_connection());
+        assert!(activity.try_begin_view());
+    }
+
+    #[test]
+    fn ninth_preparation_waits_and_can_time_out() {
+        let activity = Activity::new(MAX_LIVE_VIEWS);
+        let mut slots: Vec<_> = (0..8)
+            .map(|_| activity.begin_preparation(Instant::now() + Duration::from_secs(1)).unwrap())
+            .collect();
+        assert!(activity.begin_preparation(Instant::now() + Duration::from_millis(10)).is_none());
+        std::thread::scope(|scope| {
+            let (send, receive) = std::sync::mpsc::channel();
+            let activity = &activity;
+            scope.spawn(move || {
+                let slot = activity.begin_preparation(Instant::now() + Duration::from_secs(2));
+                send.send(slot.is_some()).unwrap();
+            });
+            assert!(matches!(receive.recv_timeout(Duration::from_millis(20)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
+            slots.pop();
+            assert!(receive.recv_timeout(Duration::from_secs(1)).unwrap());
+        });
     }
 }
 
