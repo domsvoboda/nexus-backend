@@ -98,6 +98,18 @@
       "approvedBy": "domsvoboda",
       "realGameTest": true,
       "evidence": "Explicit maintainer approval to publish the tested December release candidates, with both runtimes public before backend and launcher last. The exact x86_64 main candidate passed its GitHub Actions build and native tests; the candidate manifest, package/source hashes, metadata and packaged members were verified. The exact CLI reported 0.2.22, advertised the read-only offline check, and passed an account-free portable provider probe. In separate isolated profiles, the exact AppImage and backend selected the original Standard bf564c37 and CachyOS be24f34f candidates, rendered Redfall's menu on each, and returned cleanly after normal close with Xbox cloud saves disabled. The exact launcher/backend pair preserved a synthetic recovered checkpoint across two Core starts. No live transfer on this exact pair, gameplay mission, online match or cloud sync is claimed. Promote these original CI bytes only; leave backend-v0.2.16 as the legacy Latest release."
+    },
+    {
+      "kind": "backend",
+      "repository": "domsvoboda/nexus-backend",
+      "runId": "50400594706",
+      "commit": "3d0c81376bc554c8ba8d7aa264915b9942a983b4",
+      "manifestSha256": "8fc30dcf6203cf04d5799080723bea5e2fad426d16492f7ab493c3fe2b969877",
+      "notesSha256": "2fdfbca6a4ab96f03f1718d30587e70741d75b6346cb1d680c2c318fcc1e6279",
+      "approved": true,
+      "approvedBy": "domsvoboda",
+      "realGameTest": true,
+      "evidence": "Human authorized release after reviewing the release notes. The exact Actions candidate archive, source archive, manifest, and checksums were verified. The exact x86-64 backend and Launcher 0.6.3 reached the Redfall title menu and exited cleanly on both exact runtime candidates in isolated copy-on-write sessions with cloud saves disabled and unchanged host canaries. No online or cloud gameplay was tested."
     }
   ]
 }
