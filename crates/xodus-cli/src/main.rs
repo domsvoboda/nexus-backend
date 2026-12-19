@@ -158,6 +158,7 @@ enum SubCommand {
         json: bool,
     },
     #[command(about = "Read achievements for one Xbox title without signing in or unlocking anything")]
+    #[command(after_help = "Nexus capabilities: achievements-locale-v1")]
     Achievements {
         title_id: u32,
         #[arg(long)]

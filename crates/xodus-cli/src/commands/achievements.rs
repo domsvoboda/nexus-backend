@@ -259,6 +259,7 @@ mod tests {
             "", "p", "pl_PL", "pl--PL", "pl-",
             "-PL", "pl PL", "pl-PL,en-US",
             "pl-PL;q=0.9", "pl-PL\\r\\nInjected: yes",
+            "pl-PL\r", "pl-PL\n", "pl-PL\r\nInjected: yes", "pl-PL\0",
             "pl-PL\\n", "pl-PL\\0", "pl-Poland",
             "zh-Hant-TW-extra", "polski", "żółć",
         ] {
