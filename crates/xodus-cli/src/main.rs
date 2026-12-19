@@ -162,6 +162,10 @@ enum SubCommand {
         title_id: u32,
         #[arg(long)]
         json: bool,
+        /// Preferred Xbox locale, for example pl-PL.
+        #[arg(long, default_value = "en-US",
+              value_parser = commands::achievements::parse_locale)]
+        locale: String,
     },
     #[command(about = "Read account product entitlements without starting sign-in")]
     #[command(after_help = "Nexus capabilities: library-read-only-v1")]
@@ -761,7 +765,7 @@ async fn run_main() -> ExitCode {
         SubCommand::NativeSocial { action } => commands::native_social::run(&tokens,action).await,
         SubCommand::Social { .. } => commands::social::run(&tokens).await,
         SubCommand::GameActivity { title_id, json } => commands::game_activity::run(&tokens, title_id, json).await,
-        SubCommand::Achievements { title_id, json } => commands::achievements::run(&tokens, title_id, json).await,
+        SubCommand::Achievements { title_id, json, locale } => commands::achievements::run(&tokens, title_id, json, &locale).await,
         SubCommand::Login { player, reauth } => commands::login::run(&client, &tokens, player, reauth).await,
         SubCommand::Logout { device, accounts, player } => commands::logout::run(&tokens, device, accounts, player).await,
         SubCommand::Extract {
