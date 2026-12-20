@@ -7,12 +7,33 @@ use xodus::tokens::{AccountRole, PASSPORT_STS, TokenManager, session};
 use crate::webview;
 
 pub(super) const CLIENT_ID: &str = "000000004424da1f";
-const LOGIN_MARKET: &str = "en-US";
+pub(crate) fn parse_locale(value: &str) -> Result<String, String> {
+    let parts: Vec<_> = value.split('-').collect();
+    let valid = value.len() <= 35
+        && matches!(parts.len(), 2 | 3)
+        && matches!(parts[0].len(), 2 | 3)
+        && parts[0].bytes().all(|b| b.is_ascii_alphabetic())
+        && (parts.len() != 3 || (
+            parts[1].len() == 4
+            && parts[1].bytes().all(|b| b.is_ascii_alphabetic())
+        ))
+        && parts.last().is_some_and(|region|
+            (region.len() == 2
+                && region.bytes().all(|b| b.is_ascii_alphabetic()))
+            || (region.len() == 3
+                && region.bytes().all(|b| b.is_ascii_digit()))
+        );
+    if valid {
+        Ok(value.to_owned())
+    } else {
+        Err("Invalid sign-in locale".into())
+    }
+}
 const USER_AUTH_SCOPE: &str = "scope=service::user.auth.xboxlive.com::MBI_SSL&api-version=2.0";
 
 /// `player` signs in the separate Xbox player account instead of the account
 /// that owns the games or subscription.
-pub async fn run(client: &reqwest::Client, tokens: &TokenManager, player: bool, reauth: bool) -> ExitCode {
+pub async fn run(client: &reqwest::Client, tokens: &TokenManager, player: bool, reauth: bool, locale: String) -> ExitCode {
     super::subscription::clear();
     let role = if player { AccountRole::Xbox } else { AccountRole::License };
     if reauth {
@@ -30,7 +51,7 @@ pub async fn run(client: &reqwest::Client, tokens: &TokenManager, player: bool, 
         eprintln!("Invalid STS token");
         return ExitCode::FAILURE;
     };
-    let handler = LoginHandler::new(client.clone(), token);
+    let handler = LoginHandler::new(client.clone(), token, locale);
     let output = match webview::run_sessions(handler) {
         Ok(output) => output.flatten(),
         Err(error) => {
@@ -107,15 +128,17 @@ struct LoginHandler {
     client: reqwest::Client,
     device: xodus::models::secrets::LegacyToken,
     client_id: String,
+    locale: String,
     finish: bool,
 }
 
 impl LoginHandler {
-    fn new(client: reqwest::Client, device: xodus::models::secrets::LegacyToken) -> Self {
+    fn new(client: reqwest::Client, device: xodus::models::secrets::LegacyToken, locale: String) -> Self {
         Self {
             client,
             device,
             client_id: CLIENT_ID.to_string(),
+            locale,
             finish: false,
         }
     }
@@ -178,7 +201,7 @@ impl webview::SessionHandler for LoginHandler {
     ) -> Result<(), Box<dyn std::error::Error>> {
         runtime.open_session(webview::login_request(
             self.client_id.clone(),
-            LOGIN_MARKET.to_string(),
+            self.locale.clone(),
         ));
         Ok(())
     }
@@ -223,5 +246,26 @@ impl webview::SessionHandler for LoginHandler {
         _runtime: &mut webview::RuntimeCommands,
     ) -> Result<webview::HandlerControl<Self::Output>, Box<dyn std::error::Error>> {
         Ok(webview::HandlerControl::Complete(None))
+    }
+}
+
+
+#[cfg(test)]
+mod login_locale_tests {
+    use super::parse_locale;
+
+    #[test]
+    fn accepts_supported_locale_shapes() {
+        for locale in ["pl-PL", "en-US", "de-DE", "zh-Hans-CN", "es-419"] {
+            assert_eq!(parse_locale(locale).unwrap(), locale);
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_and_injected_values() {
+        for locale in ["", "pl_PL", "pl-PL&hosted=0",
+                       "en-US?x=1", "en-US\n", "../pl-PL"] {
+            assert!(parse_locale(locale).is_err());
+        }
     }
 }

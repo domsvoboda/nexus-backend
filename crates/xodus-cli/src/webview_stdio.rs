@@ -355,3 +355,19 @@ mod tests {
         assert_eq!(first, second);
     }
 }
+
+
+#[test]
+fn login_locale_initial_url_changes_only_market() {
+    let baseline = login_request("synthetic-client".into(), "en-US".into());
+    assert!(baseline.url.as_str().contains("&mkt=en-US&"));
+
+    for locale in ["pl-PL", "de-DE", "fr-FR", "ja-JP"] {
+        let request = login_request("synthetic-client".into(), locale.into());
+        let expected = baseline.url.as_str().replace(
+            "&mkt=en-US&",
+            &format!("&mkt={locale}&"),
+        );
+        assert_eq!(request.url.as_str(), expected.as_str());
+    }
+}
