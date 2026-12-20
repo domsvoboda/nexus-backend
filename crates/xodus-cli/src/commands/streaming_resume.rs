@@ -220,7 +220,10 @@ async fn streaming_resume_repairs_old_encrypted_tail_with_actual_range_download(
         let mut out = tokio::fs::OpenOptions::new().write(true).open(&path).await.unwrap();
         let offset = prepare_output(&mut out, journal.offset("fixture.exe", length), &files["fixture.exe"]).await.unwrap();
         assert_eq!(offset, length / 4096 * 4096);
-        journal.checkpoint("fixture.exe", offset).unwrap();
+        let journal = std::sync::Arc::new(std::sync::Mutex::new(journal));
+        let (tx, rx) = tokio::sync::mpsc::channel(BATCH_SIZE);
+        let worker = tokio::spawn(drain_completed(rx, journal.clone()));
+        fence(&tx, "fixture.exe", &out, offset).await.unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let body = ciphertext.clone();
@@ -237,14 +240,23 @@ async fn streaming_resume_repairs_old_encrypted_tail_with_actual_range_download(
         header[528..536].copy_from_slice(&116444736000000000u64.to_le_bytes());
         header[652..656].copy_from_slice(&4u32.to_le_bytes());
         let xvd = msixvc::xvd::XvdFile::parse(std::io::Cursor::new(header)).await.unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(3), xvd.download_file_http(
-            &reqwest::Client::new(), &format!("http://{address}/synthetic"), &mut out,
+        let mut buffered = tokio::io::BufWriter::with_capacity(2 << 20, &mut out);
+        tokio::time::timeout(std::time::Duration::from_secs(3), xvd.download_file_http_async(
+            &reqwest::Client::new(), &format!("http://{address}/synthetic"), &mut buffered,
             &files["fixture.exe"], [0;32], |_,_| {}, None, offset,
-            |pos| journal.checkpoint("fixture.exe", pos),
+            async |writer, pos| {
+                if pos != length { fence(&tx, "fixture.exe", writer.get_ref(), pos).await?; }
+                Ok(())
+            },
         )).await.unwrap().unwrap();
+        assert!(buffered.buffer().is_empty());
+        assert_eq!(journal.lock().unwrap().offset("fixture.exe", length), offset);
+        tx.send(("fixture.exe".into(), out.try_clone().await.unwrap(), length, None)).await.unwrap();
+        drop(tx);
+        worker.await.unwrap().unwrap();
         server.await.unwrap();
         assert_eq!(fs::read(&path).unwrap(), ciphertext);
-        assert_eq!(journal.offset("fixture.exe", length), length);
+        assert_eq!(journal.lock().unwrap().offset("fixture.exe", length), length);
         assert_eq!(prepare_output(&mut out, length, &files["fixture.exe"]).await.unwrap(), length);
         assert_eq!(fs::read(&path).unwrap(), ciphertext);
     }
@@ -423,6 +435,11 @@ impl Journal {
         if valid { offset } else { 0 }
     }
 
+    pub(super) fn recorded(&self, name: &str) -> bool {
+        self.entries.contains_key(name)
+    }
+
+    #[cfg(test)]
     pub(super) fn begin_download(&mut self, name: &str, offset: u64) -> io::Result<()> {
         // Missing records already replay at zero. Never skip invalidating an
         // older checkpoint when a damaged output has to start over.
@@ -503,32 +520,65 @@ impl Journal {
     }
 }
 
-pub(super) const BATCH_SIZE: usize = 32;
-pub(super) type Completed = (String, tokio::fs::File, u64);
+pub(super) const BATCH_SIZE: usize = 64;
+type Ack = tokio::sync::oneshot::Sender<()>;
+pub(super) type Completed = (String, tokio::fs::File, u64, Option<Ack>);
 
-// Bound both open files and uncheckpointed work. On pause the timer still
-// drains the queue; on shutdown the sender closes and the last batch settles.
+// A rewind, pause or periodic checkpoint fences only its own stream. Hold a
+// duplicate descriptor through publication even if another stream cancels it.
+pub(super) async fn fence(
+    tx: &tokio::sync::mpsc::Sender<Completed>, name: &str, file: &tokio::fs::File, offset: u64,
+) -> io::Result<()> {
+    let (ack, done) = tokio::sync::oneshot::channel();
+    let closed = || io::Error::other("download checkpoint worker stopped");
+    tx.send((name.to_owned(), file.try_clone().await?, offset, Some(ack))).await.map_err(|_| closed())?;
+    done.await.map_err(|_| closed())
+}
+
+// Estimate a quarter second of durable output, smoothing seek/flush jitter.
+// A slow disk still groups small files; a fast disk never queues unlimited work.
+fn next_budget(current: u64, bytes: u64, elapsed: std::time::Duration) -> u64 {
+    let sample = (bytes as f64 * 0.25 / elapsed.as_secs_f64().max(0.001)) as u64;
+    (current + sample.clamp(4 << 20, 64 << 20)) / 2
+}
+
 pub(super) async fn drain_completed(
     mut rx: tokio::sync::mpsc::Receiver<Completed>,
-    journal: &std::sync::Mutex<Journal>,
+    journal: std::sync::Arc<std::sync::Mutex<Journal>>,
 ) -> io::Result<()> {
+    let mut budget = 16 << 20;
     while let Some(first) = rx.recv().await {
+        let mut bytes = first.2;
         let mut batch = vec![first];
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(250);
-        while batch.len() < BATCH_SIZE {
-            match tokio::time::timeout_at(deadline, rx.recv()).await {
-                Ok(Some(item)) => batch.push(item),
-                _ => break,
-            }
+        while batch.len() < BATCH_SIZE && bytes < budget {
+            // Do not wait for more work when an active stream is fenced.
+            let item = if batch.iter().any(|item| item.3.is_some()) {
+                rx.try_recv().ok()
+            } else {
+                tokio::time::timeout_at(deadline, rx.recv()).await.ok().flatten()
+            };
+            let Some(item) = item else { break; };
+            bytes = bytes.saturating_add(item.2);
+            batch.push(item);
         }
-        // Wait for *all* outstanding writes even on error. Keep descriptors
-        // alive through the inode check and never publish unsynced data.
-        let synced = futures_util::future::join_all(batch.iter_mut().map(|(_, file, offset)| {
+        let start = std::time::Instant::now();
+        let synced = futures_util::future::join_all(batch.iter_mut().map(|(_, file, offset, _)| {
             sync_output(file, *offset)
         })).await.into_iter().collect::<io::Result<Vec<_>>>()?;
-        journal.lock().unwrap().append_synced_batch(
-            batch.iter().map(|(name, _, _)| name.as_str()).zip(synced),
-        )?;
+        let journal = journal.clone();
+        let full_files = batch.iter().all(|item| item.3.is_none());
+        // Tail reads, path checks and journal fsync must not park the HTTP reactor.
+        tokio::task::spawn_blocking(move || -> io::Result<()> {
+            journal.lock().unwrap().append_synced_batch(
+                batch.iter().map(|item| item.0.as_str()).zip(synced),
+            )?;
+            for (_, _, _, ack) in batch {
+                if let Some(ack) = ack { let _ = ack.send(()); }
+            }
+            Ok(())
+        }).await??;
+        if full_files { budget = next_budget(budget, bytes, start.elapsed()); }
     }
     Ok(())
 }
@@ -549,6 +599,35 @@ fn tail(path: &Path, offset: u64) -> io::Result<String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn streaming_budget_tracks_durable_rate_with_bounds() {
+        let mut budget = 16 << 20;
+        for _ in 0..32 { budget = next_budget(budget, 128 << 20, std::time::Duration::ZERO); }
+        assert!((63 << 20..=64 << 20).contains(&budget));
+        for _ in 0..32 { budget = next_budget(budget, 4096, std::time::Duration::from_secs(2)); }
+        assert_eq!(budget, 4 << 20);
+    }
+
+    #[tokio::test]
+    async fn streaming_fence_waits_for_durable_prefix_and_propagates_failure() {
+        for short in [false, true] {
+            let (root, files, identity) = replay_fixture();
+            let (journal, _) = Journal::open_package(root.path(), None, &identity, &files).unwrap();
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            let writer = async {
+                let file = tokio::fs::File::open(root.path().join("early.bin")).await.unwrap();
+                let result = fence(&tx, "early.bin", &file, if short { 12288 } else { 4096 }).await;
+                drop(tx);
+                assert_eq!(result.is_err(), short);
+                let saved = Journal::replay(root.path(), &identity, &files).unwrap().journal;
+                assert_eq!(saved.offset("early.bin", 8192), if short { 0 } else { 4096 });
+            };
+            let drain = drain_completed(rx, std::sync::Arc::new(std::sync::Mutex::new(journal)));
+            let (_, result) = tokio::join!(writer, drain);
+            assert_eq!(result.is_err(), short);
+        }
+    }
+
     #[tokio::test]
     async fn streaming_batch_replays_only_durable_outputs_and_invalidates_old_offsets() {
         let (root, files, identity) = replay_fixture();
@@ -557,11 +636,11 @@ mod tests {
         for name in files.keys() {
             journal.begin_download(name, 0).unwrap();
             let file = tokio::fs::File::open(root.path().join(name)).await.unwrap();
-            tx.send((name.clone(), file, 8192)).await.unwrap();
+            tx.send((name.clone(), file, 8192, None)).await.unwrap();
         }
         drop(tx);
         assert!(Journal::replay(root.path(), &identity, &files).unwrap().journal.entries.is_empty());
-        drain_completed(rx, &std::sync::Mutex::new(journal)).await.unwrap();
+        drain_completed(rx, std::sync::Arc::new(std::sync::Mutex::new(journal))).await.unwrap();
         let (mut replay, _) = Journal::open_package(root.path(), None, &identity, &files).unwrap();
         for name in files.keys() { assert_eq!(replay.offset(name, 8192), 8192); }
         replay.begin_download("early.bin", 0).unwrap();
@@ -577,12 +656,12 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::channel(BATCH_SIZE);
         for name in ["early.bin", "late.exe"] {
             let file = tokio::fs::File::open(root.path().join(name)).await.unwrap();
-            tx.send((name.to_owned(), file, 8192)).await.unwrap();
+            tx.send((name.to_owned(), file, 8192, None)).await.unwrap();
         }
         drop(tx);
         fs::rename(root.path().join("late.exe"), root.path().join("old")).unwrap();
         fs::write(root.path().join("late.exe"), [0; 8192]).unwrap();
-        assert!(drain_completed(rx, &std::sync::Mutex::new(journal)).await.is_err());
+        assert!(drain_completed(rx, std::sync::Arc::new(std::sync::Mutex::new(journal))).await.is_err());
         assert!(Journal::replay(root.path(), &identity, &files).unwrap().journal.entries.is_empty());
     }
 
@@ -591,36 +670,38 @@ mod tests {
     async fn streaming_batch_disk_benchmark() {
         use super::super::schedule;
         use tokio::io::AsyncWriteExt;
-        let files: HashMap<_, _> = (0..96).map(|id| (format!("{id}.bin"), SegmentFile {
-            offset: 0, length: 65536, data_hashs: vec![], keep_encrypted: false,
+        let files: HashMap<_, _> = (0..128).map(|id| (format!("{id}.bin"), SegmentFile {
+            offset: 0, length: [88, 172, 172, 172, 172, 768, 1536, 4096][id % 8] * 1024,
+            data_hashs: vec![], keep_encrypted: false,
         })).collect();
-        for (batched, fixed) in [(false, Some(4)), (true, Some(4)), (true, None)] {
+        let mut names: Vec<_> = files.keys().collect();
+        names.sort();
+        let data = vec![42; 4 << 20];
+        for all in [false, true, true, false] {
             let root = tempfile::tempdir().unwrap();
-            let journal = std::sync::Mutex::new(Journal::open(root.path(), "benchmark", &files).unwrap());
+            let journal = std::sync::Arc::new(std::sync::Mutex::new(Journal::open(root.path(), "benchmark", &files).unwrap()));
             let (tx, rx) = tokio::sync::mpsc::channel(BATCH_SIZE);
             let start = std::time::Instant::now();
             let signals = schedule::Signals::default();
-            let producer = schedule::run(files.keys().map(move |name| (name, tx.clone())), fixed, &signals, |(name, sender)| {
-                let (root, journal, signals) = (&root, &journal, &signals);
+            let producer = schedule::run(names.iter().copied().map(move |name| (name, tx.clone())), Some(16), &signals, |(name, sender)| {
+                let (root, journal, data) = (&root, &journal, &data);
+                let length = files[name].length;
                 async move {
                     let mut file = tokio::fs::File::create(root.path().join(name)).await.unwrap();
-                    if batched { journal.lock().unwrap().begin_download(name, 0).unwrap(); }
-                    else { journal.lock().unwrap().checkpoint(name, 0).unwrap(); }
-                    file.write_all(&vec![42; 65536]).await.unwrap();
-                    file.flush().await.unwrap();
-                    signals.advance(65536);
-                    if batched {
-                        if sender.capacity() == 0 { signals.disk_busy(); }
-                        sender.send((name.clone(), file, 65536)).await.unwrap();
-                    }
-                    else { journal.lock().unwrap().checkpoint(name, 65536).unwrap(); }
+                    let cap = if all { (2 << 20).min(length as usize) } else { 0 };
+                    let mut writer = tokio::io::BufWriter::with_capacity(cap, &mut file);
+                    for chunk in data[..length as usize].chunks(256 << 10) { writer.write_all(chunk).await.unwrap(); }
+                    writer.flush().await.unwrap();
+                    if all || length <= 512 << 10 {
+                        sender.send((name.clone(), file, length, None)).await.unwrap();
+                    } else { journal.lock().unwrap().checkpoint(name, length).unwrap(); }
                 }
             });
-            let (_, result) = tokio::join!(producer, drain_completed(rx, &journal));
+            let (_, result) = tokio::join!(producer, drain_completed(rx, journal.clone()));
             result.unwrap();
-            eprintln!("batched={batched} fixed={fixed:?} elapsed={:?}", start.elapsed());
+            eprintln!("all_sizes={all} elapsed={:?}", start.elapsed());
             let replay = Journal::open(root.path(), "benchmark", &files).unwrap();
-            for name in files.keys() { assert_eq!(replay.offset(name, 65536), 65536); }
+            for (name, file) in &files { assert_eq!(replay.offset(name, file.length), file.length); }
         }
     }
 

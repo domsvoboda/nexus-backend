@@ -947,7 +947,60 @@ impl XvdFile {
         .await
     }
 
+    pub async fn download_file_http_async<Writer, Progress, Checkpoint>(
+        &self,
+        client: &reqwest::Client,
+        url: &str,
+        out: &mut Writer,
+        sfile: &SegmentFile,
+        full_key: [u8; 32],
+        progress: Progress,
+        pause: Option<tokio::sync::watch::Receiver<bool>>,
+        resume_offset: u64,
+        checkpoint: Checkpoint,
+    ) -> Result<(), Box<dyn std::error::Error>>
+    where
+        Writer: AsyncWrite + Unpin,
+        Progress: FnMut(u64, u64),
+        Checkpoint: AsyncFnMut(&mut Writer, u64) -> std::io::Result<()>,
+    {
+        Self::download_segment_http_async(
+            &self.encrypted_section_infos,
+            client,
+            url,
+            out,
+            sfile,
+            full_key,
+            progress,
+            pause,
+            resume_offset,
+            checkpoint,
+        )
+        .await
+    }
+
     async fn download_segment_http<Writer, Progress, Checkpoint>(
+        sections: &[EncryptedSectionInfo],
+        client: &reqwest::Client,
+        url: &str,
+        out: &mut Writer,
+        sfile: &SegmentFile,
+        full_key: [u8; 32],
+        progress: Progress,
+        pause: Option<tokio::sync::watch::Receiver<bool>>,
+        resume_offset: u64,
+        mut checkpoint: Checkpoint,
+    ) -> Result<(), Box<dyn std::error::Error>>
+    where
+        Writer: AsyncWrite + Unpin,
+        Progress: FnMut(u64, u64),
+        Checkpoint: FnMut(u64) -> std::io::Result<()>,
+    {
+        Self::download_segment_http_async(sections, client, url, out, sfile, full_key,
+            progress, pause, resume_offset, async |_, position| checkpoint(position)).await
+    }
+
+    async fn download_segment_http_async<Writer, Progress, Checkpoint>(
         sections: &[EncryptedSectionInfo],
         client: &reqwest::Client,
         url: &str,
@@ -962,7 +1015,7 @@ impl XvdFile {
     where
         Writer: AsyncWrite + Unpin,
         Progress: FnMut(u64, u64),
-        Checkpoint: FnMut(u64) -> std::io::Result<()>,
+        Checkpoint: AsyncFnMut(&mut Writer, u64) -> std::io::Result<()>,
     {
         if sfile.length == 0 {
             return Ok(());
@@ -1026,7 +1079,7 @@ impl XvdFile {
                     out.write_all(&write_batch).await?;
                     write_batch.clear();
                     out.flush().await?;
-                    checkpoint(sfile.length - remaining)?;
+                    checkpoint(out, sfile.length - remaining).await?;
                     control.wait_for(|paused| !*paused).await.ok();
                     // Time spent intentionally paused is not a network stall.
                     transfer.disconnect();
@@ -1052,7 +1105,7 @@ impl XvdFile {
                     out.write_all(&write_batch).await?;
                     write_batch.clear();
                     out.flush().await?;
-                    checkpoint(sfile.length - remaining)?;
+                    checkpoint(out, sfile.length - remaining).await?;
                     return Err(Box::new(result.err().unwrap_or(TransferError::new("transfer-eof", 0))));
                 }
             };
@@ -1117,7 +1170,7 @@ impl XvdFile {
                 out.write_all(&write_batch).await?;
                 write_batch.clear();
                 out.flush().await?;
-                checkpoint(written)?;
+                checkpoint(out, written).await?;
                 last_checkpoint = written;
             }
         }
@@ -1129,7 +1182,7 @@ impl XvdFile {
         }
         out.write_all(&write_batch).await?;
         out.flush().await?;
-        checkpoint(sfile.length)?;
+        checkpoint(out, sfile.length).await?;
         Ok(())
     }
 

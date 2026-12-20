@@ -26,10 +26,8 @@ where
 }
 // The HTTP reader can report EOF both at a periodic boundary and on return.
 // Only settle may commit the final offset, after successful completion and flush.
-pub(super) fn intermediate_checkpoint(
-    length: u64, mut save: impl FnMut(u64) -> std::io::Result<()>,
-) -> impl FnMut(u64) -> std::io::Result<()> {
-    move |position| if position == length { Ok(()) } else { save(position) }
+pub(super) fn intermediate_checkpoint(length: u64, position: u64) -> bool {
+    position != length
 }
 
 pub(super) async fn settle<W: AsyncWrite + Unpin>(
@@ -83,8 +81,9 @@ mod tests {
             let mut offsets = Vec::new();
             let end = 64 * 1024 * 1024;
             {
-                let mut progress = intermediate_checkpoint(end, |offset| { offsets.push(offset); Ok(()) });
-                for position in [4096, end / 2, end, end] { progress(position).unwrap(); }
+                for position in [4096, end / 2, end, end] {
+                    if intermediate_checkpoint(end, position) { offsets.push(position); }
+                }
             }
             let result = if success { Ok(()) } else { Err(cancelled()) };
             let settled = settle(&mut tokio::io::sink(), result, || { offsets.push(end); Ok(()) }).await;
