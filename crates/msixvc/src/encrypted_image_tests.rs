@@ -158,6 +158,67 @@ fn streaming_update_verifier_checks_licensed_plaintext_ciphertext_wrong_keys_and
 }
 
 
+#[tokio::test]
+async fn launch_image_batches_preserve_bytes_progress_and_next_input() {
+    for length in [0, 1, 262143, 262144, 262145, 524395] {
+        let (xvd, file, key, plain, mut ciphertext) = fixture(length);
+        let end = ciphertext.len() as u64;
+        ciphertext.extend_from_slice(b"next image");
+        let mut input = Cursor::new(ciphertext);
+        let mut output = Vec::new();
+        let mut offsets = Vec::new();
+        xvd.mount_mem_fd(&mut input, &mut output, &file, key, |offset, total| {
+            assert_eq!(total, length);
+            offsets.push(offset);
+        }).await.unwrap();
+        assert_eq!(input.position(), end);
+        assert_eq!(output, plain);
+        assert_eq!(offsets, (0..length).step_by(PAGE_SIZE).collect::<Vec<_>>());
+    }
+}
+
+#[tokio::test]
+async fn launch_image_rejects_output_errors_in_full_and_final_batches() {
+    for length in [107, 262145] {
+        let (xvd, file, key, _, ciphertext) = fixture(length);
+        let (mut output, peer) = tokio::io::duplex(16);
+        drop(peer);
+        let mut input = Cursor::new(ciphertext);
+        let result = timeout(std::time::Duration::from_secs(2),
+            xvd.mount_mem_fd(&mut input, &mut output, &file, key, |_, _| {})).await.unwrap();
+        assert_eq!(result.unwrap_err().downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::BrokenPipe);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "synthetic launch image I/O benchmark, not game startup time"]
+async fn launch_image_file_benchmark() {
+    fn scratch() -> tokio::fs::File {
+        let path = std::env::temp_dir().join(format!("nexus-launch-{}.bin", Uuid::new_v4()));
+        let file = std::fs::OpenOptions::new().create_new(true).read(true).write(true).open(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        tokio::fs::File::from_std(file)
+    }
+    let (xvd, file, key, plain, ciphertext) = fixture(16 * 1024 * 1024 + 107);
+    let mut input = scratch();
+    input.write_all(&ciphertext).await.unwrap();
+    input.flush().await.unwrap();
+    for _ in 0..5 {
+        input.rewind().await.unwrap();
+        let mut output = scratch();
+        let start = std::time::Instant::now();
+        xvd.mount_mem_fd(&mut input, &mut output, &file, key, |_, _| {}).await.unwrap();
+        output.flush().await.unwrap();
+        let elapsed = start.elapsed();
+        output.rewind().await.unwrap();
+        let mut bytes = Vec::new();
+        output.read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(bytes, plain);
+        eprintln!("LAUNCH_IMAGE_BENCH bytes={} micros={}", file.length, elapsed.as_micros());
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "synthetic encrypted loopback/disk benchmark, not Internet bandwidth"]
 async fn streaming_encrypted_loopback_file_benchmark() {

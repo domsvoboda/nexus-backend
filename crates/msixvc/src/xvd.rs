@@ -1226,6 +1226,12 @@ impl XvdFile {
             } else {
                 to_write
             };
+            // A launch image is disposable. Never retry a partially written page
+            // or stall launch indefinitely on an output error.
+            if decrypt_all {
+                out.write_all(&page[..to_write]).await?;
+                continue;
+            }
             while let Err(err) = out.write_all(&page[..to_write]).await {
                 eprintln!("Error write file {} waiting 30s", err);
                 println!("Error write file {} waiting 30s", err);
@@ -1268,7 +1274,16 @@ impl XvdFile {
         Writer: AsyncWrite + Unpin,
         Progress: FnMut(u64, u64),
     {
-        self.extract_file_ex(i, out, sfile, full_key, progress, true)
-            .await
+        // Keep the 4 KiB page contract, but amortize async file operations. Do
+        // not read ahead into the next image or expose an unflushed descriptor.
+        let padded = sfile.length.div_ceil(PAGE_SIZE as u64).checked_mul(PAGE_SIZE as u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "launch image too large"))?;
+        if padded == 0 { return Ok(()); }
+        let capacity = padded.min(256 * 1024) as usize;
+        let mut reader = BufReader::with_capacity(capacity, i.take(padded));
+        let mut writer = tokio::io::BufWriter::with_capacity(capacity, out);
+        self.extract_file_ex(&mut reader, &mut writer, sfile, full_key, progress, true).await?;
+        writer.flush().await?;
+        Ok(())
     }
 }
