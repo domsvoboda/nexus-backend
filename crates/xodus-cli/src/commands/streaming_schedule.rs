@@ -81,20 +81,29 @@ pub(super) async fn run<I, F, Fut>(
             };
             active.push(start(job));
         }
-        active.next().await;
         if fixed.is_some() {
+            active.next().await;
             continue;
         }
-        let elapsed = last.elapsed();
-        if elapsed < Duration::from_secs(1) {
+        // A large file may not finish for minutes. Keep one deadline across
+        // completions, and poll active jobs even when the window has shrunk.
+        let deadline = last + Duration::from_secs(1);
+        tokio::select! {
+            biased;
+            _ = active.next() => {},
+            _ = tokio::time::sleep_until(deadline) => {},
+        }
+        let sampled = Instant::now();
+        if sampled < deadline {
             continue;
         }
+        let elapsed = sampled - last;
         let now = range_retries();
         let pressure = signals.blocked.replace(false) || now != retries;
         let rate = signals.bytes.replace(0) as f64 / elapsed.as_secs_f64();
         window.sample(rate, pressure);
         retries = now;
-        last = Instant::now();
+        last = sampled;
     }
 }
 
@@ -127,6 +136,30 @@ mod tests {
         assert_eq!(w.limit, 2);
         w.sample(4., false);
         assert_eq!(w.limit, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn streaming_schedule_recovers_during_a_long_file_without_restarting_it() {
+        let signals = Signals::default();
+        let start = Instant::now();
+        let second = Cell::new(None);
+        let finished = Cell::new(0);
+        run(0..6, None, &signals, |id| {
+            let (signals, second, finished) = (&signals, &second, &finished);
+            async move {
+                if id == 5 { second.set(Some(start.elapsed())); }
+                for _ in 0..if id < 4 { 2 } else { 30 } {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    signals.advance(1 << 20);
+                    if id < 4 { signals.disk_busy(); }
+                }
+                finished.set(finished.get() + 1);
+            }
+        }).await;
+        // Two pressure samples force 4 -> 2 -> 1. No new admission until
+        // the cooldown expires, but no need to wait for the 30s job either.
+        assert!((5..=7).contains(&second.get().unwrap().as_secs()));
+        assert_eq!(finished.get(), 6);
     }
 
     #[tokio::test(start_paused = true)]
