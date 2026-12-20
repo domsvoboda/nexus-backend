@@ -5,6 +5,14 @@ use reqwest::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_RANGE, RANGE};
 use std::{pin::Pin, time::Duration};
 use tokio::time::{Instant, sleep, timeout};
 
+// One streaming installation per CLI process. A monotonic counter lets the
+// scheduler notice recoverable errors without changing range retry behavior.
+static RANGE_RETRIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn range_retries() -> u64 {
+    RANGE_RETRIES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TransferError {
     pub stage: &'static str,
@@ -110,6 +118,7 @@ impl RangeReader {
         self.policy.budget.saturating_sub(self.idle_spent)
     }
     async fn retry(&mut self, error: TransferError) -> Result<(), TransferError> {
+        RANGE_RETRIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Never poll an exhausted/broken old stream after a reconnect fails.
         self.body = None;
         if self.failures >= self.policy.retries || self.remaining().is_zero() {

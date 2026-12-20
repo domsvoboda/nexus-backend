@@ -4,7 +4,6 @@ use std::process::ExitCode;
 use std::vec;
 
 use fs2::available_space;
-use futures_util::{StreamExt, stream};
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use msixvc::streaming;
 use msixvc::xvd::{SegmentFile, XvdFile};
@@ -19,6 +18,8 @@ use crate::package::get_packages;
 
 #[path = "streaming_progress.rs"]
 mod progress;
+#[path = "streaming_schedule.rs"]
+mod schedule;
 #[path = "streaming_resume.rs"]
 mod resume;
 #[path = "streaming_failure.rs"]
@@ -624,7 +625,10 @@ where
 
     let remote_xvd_ref = &remote_xvd;
     let (failed, failure_signal) = tokio::sync::watch::channel(false);
-    stream::iter(
+    let (completed, receiver) = tokio::sync::mpsc::channel(resume::BATCH_SIZE);
+    let signals = schedule::Signals::default();
+    let fixed = if stage.is_some() { Some(1) } else if url.starts_with("file://") { Some(parallel.unwrap_or(4)) } else { parallel };
+    let producer = schedule::run(
         pending
             .into_iter()
             .map(|(n, v)| Job {
@@ -636,13 +640,15 @@ where
                     keep_encrypted: v.keep_encrypted,
                 },
             })
-            .enumerate(),
-    )
-    .for_each_concurrent(if stage.is_some() { 1 } else { parallel.unwrap_or(4).max(1) }, |(id, job)| {
+            .enumerate()
+            .map(move |(id, job)| (id, job, completed.clone())),
+        fixed, &signals, |(id, job, completed)| {
+        let signals = &signals;
         let tx = tx.clone();
         let client = client.clone();
         let mut pause = pause.clone();
         let journal = journal.clone();
+        let batch = stage.is_none() && !url.starts_with("file://") && job.content.length <= 512 * 1024;
         let installed_journal = installed_journal.clone();
         let stage = stage.as_deref();
         let old = lfiles.get(&job.name);
@@ -675,8 +681,11 @@ where
             }
             offset = resume::prepare_output(&mut fout, offset, &job.content).await?;
             let mut lp = offset;
+            let mut observed = offset;
 
-            let progress = |pos, _| {
+            let progress = |pos: u64, _| {
+                signals.advance(pos.saturating_sub(observed));
+                observed = pos;
                 if tx
                     .try_send(ProgressEvent::Advanced {
                         id,
@@ -708,10 +717,11 @@ where
             if offset == job.content.length {
                 return Ok::<(),failure::Error>(());
             }
-            journal
-                .lock()
-                .unwrap()
-                .checkpoint(&job.name, offset)?;
+            if stage.is_none() && !url.starts_with("file://") {
+                journal.lock().unwrap().begin_download(&job.name, offset)?;
+            } else {
+                journal.lock().unwrap().checkpoint(&job.name, offset)?;
+            }
 
             if stage.is_some() && !url.starts_with("file://") {
                 update::transfer(remote_xvd_ref,&client,url,&resume::target(out,&job.name)?,old,
@@ -742,7 +752,16 @@ where
             Ok(())
             };
             let result = failure::run_or_cancel(failure_signal, operation).await;
-            let result = failure::settle(&mut fout, result, || journal.lock().unwrap().checkpoint(&job.name,job.content.length)).await;
+            let result = failure::settle(&mut fout, result, || {
+                if batch { Ok(()) } else { journal.lock().unwrap().checkpoint(&job.name,job.content.length) }
+            }).await;
+            if batch && result.is_ok() {
+                if completed.capacity() == 0 { signals.disk_busy(); }
+                if completed.send((job.name.clone(), fout, job.content.length)).await.is_err() {
+                    // The consumer reports the underlying storage failure.
+                    return;
+                }
+            }
             let result = result.and_then(|()| {
                 if let Some(stage) = stage {
                     update::commit(stage,out,&job.name)?;
@@ -755,9 +774,13 @@ where
                 Err(error) => { if !failed.send_replace(true) { failure::report(error.as_ref()); } }
             }
         }
-    })
-    .await;
-
+    });
+    let consumer = async {
+        if let Err(error) = resume::drain_completed(receiver, &journal).await {
+            if !failed.send_replace(true) { failure::report(&error); }
+        }
+    };
+    tokio::join!(producer, consumer);
     if *failed.borrow() { return ExitCode::FAILURE; }
     tx.send(ProgressEvent::UpdateStatus {
         name: "Finalizing".to_owned(),

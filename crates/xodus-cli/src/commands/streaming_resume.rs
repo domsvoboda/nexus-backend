@@ -423,6 +423,13 @@ impl Journal {
         if valid { offset } else { 0 }
     }
 
+    pub(super) fn begin_download(&mut self, name: &str, offset: u64) -> io::Result<()> {
+        // Missing records already replay at zero. Never skip invalidating an
+        // older checkpoint when a damaged output has to start over.
+        if offset == 0 && !self.entries.contains_key(name) { return Ok(()); }
+        self.checkpoint(name, offset)
+    }
+
     pub(super) fn checkpoint(&mut self, name: &str, offset: u64) -> io::Result<()> {
         let file = target(&self.root, name)?;
         // File data reaches storage before the journal claims it can be resumed.
@@ -431,26 +438,40 @@ impl Journal {
     }
 
     pub(super) fn checkpoint_synced(&mut self, name: &str, synced: SyncedCheckpoint) -> io::Result<()> {
-        use std::os::unix::fs::MetadataExt;
-        let file = target(&self.root, name)?;
-        let meta = fs::metadata(&file)?;
-        if !meta.is_file() || meta.dev() != synced.device || meta.ino() != synced.inode || meta.len() < synced.offset {
-            return Err(io::Error::other("checkpoint output changed after data sync"));
+        self.append_synced_batch([(name, synced)])
+    }
+
+    fn append_synced_batch<'a>(&mut self, batch: impl IntoIterator<Item = (&'a str, SyncedCheckpoint)>) -> io::Result<()> {
+        let mut records = Vec::new();
+        let mut entries = Vec::new();
+        for (name, synced) in batch {
+            let file = target(&self.root, name)?;
+            let meta = fs::metadata(&file)?;
+            if !meta.is_file() || meta.dev() != synced.device || meta.ino() != synced.inode || meta.len() < synced.offset {
+                return Err(io::Error::other("checkpoint output changed after data sync"));
+            }
+            let entry = Checkpoint { offset: synced.offset, tail: tail(&file, synced.offset)? };
+            writeln!(records, "{}", self.record(name, &entry)?)?;
+            entries.push((name.to_owned(), entry));
         }
-        self.append_checkpoint(name, &file, synced.offset)
+        self.persist_records(&records, entries)
     }
 
     fn append_checkpoint(&mut self, name: &str, file: &Path, offset: u64) -> io::Result<()> {
         let entry = Checkpoint { offset, tail: tail(file, offset)? };
-        let record = self.record(name, &entry)?;
+        let record = format!("{}\n", self.record(name, &entry)?);
+        self.persist_records(record.as_bytes(), [(name.to_owned(), entry)])
+    }
+
+    fn persist_records(&mut self, records: &[u8], entries: impl IntoIterator<Item = (String, Checkpoint)>) -> io::Result<()> {
         let path = target(&self.root, JOURNAL_NAME)?;
         let mut out = fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(path)?;
-        writeln!(out, "{record}")?;
+        out.write_all(records)?;
         out.sync_all()?;
-        self.entries.insert(name.to_owned(), entry);
+        self.entries.extend(entries);
         Ok(())
     }
 
@@ -482,6 +503,36 @@ impl Journal {
     }
 }
 
+pub(super) const BATCH_SIZE: usize = 32;
+pub(super) type Completed = (String, tokio::fs::File, u64);
+
+// Bound both open files and uncheckpointed work. On pause the timer still
+// drains the queue; on shutdown the sender closes and the last batch settles.
+pub(super) async fn drain_completed(
+    mut rx: tokio::sync::mpsc::Receiver<Completed>,
+    journal: &std::sync::Mutex<Journal>,
+) -> io::Result<()> {
+    while let Some(first) = rx.recv().await {
+        let mut batch = vec![first];
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(250);
+        while batch.len() < BATCH_SIZE {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Some(item)) => batch.push(item),
+                _ => break,
+            }
+        }
+        // Wait for *all* outstanding writes even on error. Keep descriptors
+        // alive through the inode check and never publish unsynced data.
+        let synced = futures_util::future::join_all(batch.iter_mut().map(|(_, file, offset)| {
+            sync_output(file, *offset)
+        })).await.into_iter().collect::<io::Result<Vec<_>>>()?;
+        journal.lock().unwrap().append_synced_batch(
+            batch.iter().map(|(name, _, _)| name.as_str()).zip(synced),
+        )?;
+    }
+    Ok(())
+}
+
 fn tail(path: &Path, offset: u64) -> io::Result<String> {
     let mut file = File::open(path)?;
     if !file.metadata()?.is_file() || file.metadata()?.len() < offset {
@@ -497,6 +548,81 @@ fn tail(path: &Path, offset: u64) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn streaming_batch_replays_only_durable_outputs_and_invalidates_old_offsets() {
+        let (root, files, identity) = replay_fixture();
+        let (mut journal, _) = Journal::open_package(root.path(), None, &identity, &files).unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(BATCH_SIZE);
+        for name in files.keys() {
+            journal.begin_download(name, 0).unwrap();
+            let file = tokio::fs::File::open(root.path().join(name)).await.unwrap();
+            tx.send((name.clone(), file, 8192)).await.unwrap();
+        }
+        drop(tx);
+        assert!(Journal::replay(root.path(), &identity, &files).unwrap().journal.entries.is_empty());
+        drain_completed(rx, &std::sync::Mutex::new(journal)).await.unwrap();
+        let (mut replay, _) = Journal::open_package(root.path(), None, &identity, &files).unwrap();
+        for name in files.keys() { assert_eq!(replay.offset(name, 8192), 8192); }
+        replay.begin_download("early.bin", 0).unwrap();
+        let replay = Journal::replay(root.path(), &identity, &files).unwrap().journal;
+        assert_eq!(replay.offset("early.bin", 8192), 0);
+        assert_eq!(replay.offset("late.exe", 8192), 8192);
+    }
+
+    #[tokio::test]
+    async fn streaming_batch_rejects_replaced_output_before_appending_any_records() {
+        let (root, files, identity) = replay_fixture();
+        let (journal, _) = Journal::open_package(root.path(), None, &identity, &files).unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(BATCH_SIZE);
+        for name in ["early.bin", "late.exe"] {
+            let file = tokio::fs::File::open(root.path().join(name)).await.unwrap();
+            tx.send((name.to_owned(), file, 8192)).await.unwrap();
+        }
+        drop(tx);
+        fs::rename(root.path().join("late.exe"), root.path().join("old")).unwrap();
+        fs::write(root.path().join("late.exe"), [0; 8192]).unwrap();
+        assert!(drain_completed(rx, &std::sync::Mutex::new(journal)).await.is_err());
+        assert!(Journal::replay(root.path(), &identity, &files).unwrap().journal.entries.is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "local disk timing comparison"]
+    async fn streaming_batch_disk_benchmark() {
+        use super::super::schedule;
+        use tokio::io::AsyncWriteExt;
+        let files: HashMap<_, _> = (0..96).map(|id| (format!("{id}.bin"), SegmentFile {
+            offset: 0, length: 65536, data_hashs: vec![], keep_encrypted: false,
+        })).collect();
+        for (batched, fixed) in [(false, Some(4)), (true, Some(4)), (true, None)] {
+            let root = tempfile::tempdir().unwrap();
+            let journal = std::sync::Mutex::new(Journal::open(root.path(), "benchmark", &files).unwrap());
+            let (tx, rx) = tokio::sync::mpsc::channel(BATCH_SIZE);
+            let start = std::time::Instant::now();
+            let signals = schedule::Signals::default();
+            let producer = schedule::run(files.keys().map(move |name| (name, tx.clone())), fixed, &signals, |(name, sender)| {
+                let (root, journal, signals) = (&root, &journal, &signals);
+                async move {
+                    let mut file = tokio::fs::File::create(root.path().join(name)).await.unwrap();
+                    if batched { journal.lock().unwrap().begin_download(name, 0).unwrap(); }
+                    else { journal.lock().unwrap().checkpoint(name, 0).unwrap(); }
+                    file.write_all(&vec![42; 65536]).await.unwrap();
+                    file.flush().await.unwrap();
+                    signals.advance(65536);
+                    if batched {
+                        if sender.capacity() == 0 { signals.disk_busy(); }
+                        sender.send((name.clone(), file, 65536)).await.unwrap();
+                    }
+                    else { journal.lock().unwrap().checkpoint(name, 65536).unwrap(); }
+                }
+            });
+            let (_, result) = tokio::join!(producer, drain_completed(rx, &journal));
+            result.unwrap();
+            eprintln!("batched={batched} fixed={fixed:?} elapsed={:?}", start.elapsed());
+            let replay = Journal::open(root.path(), "benchmark", &files).unwrap();
+            for name in files.keys() { assert_eq!(replay.offset(name, 65536), 65536); }
+        }
+    }
 
     fn replay_fixture() -> (tempfile::TempDir, HashMap<String, SegmentFile>, Identity) {
         let root = tempfile::tempdir().unwrap();
