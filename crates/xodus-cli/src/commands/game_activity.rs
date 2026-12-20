@@ -2,7 +2,7 @@
 use std::{process::ExitCode, time::Duration};
 use serde_json::{Value, json};
 use xodus::tokens::TokenManager;
-use super::profile::{bounded, xbox_session};
+use super::profile::{bounded, xbox_session_identity};
 
 fn decimal(value: &str) -> bool {
     !value.is_empty() && value.len() <= 20 && value.bytes().all(|b| b.is_ascii_digit())
@@ -65,14 +65,30 @@ fn history_request(client: &reqwest::Client, authorization: &str, xuid: &str, ti
         .header("Accept-Language", "en-US")
 }
 
+async fn player_id(claim: Option<String>, profile: impl Future<Output = Result<Value, &'static str>>)
+    -> Result<String, &'static str>
+{
+    if let Some(id) = claim.filter(|id| decimal(id) && !id.starts_with('0')) { return Ok(id); }
+    user_id(&profile.await?)
+}
+
+pub(super) async fn player_session(tokens: &TokenManager)
+    -> Result<(reqwest::Client, String, String, String), &'static str>
+{
+    let (client, authorization, account, claim) = xbox_session_identity(tokens).await?;
+    let xuid = player_id(claim, async {
+        let response = client.get("https://profile.xboxlive.com/users/me/profile/settings?settings=Gamertag")
+            .header("Authorization", &authorization).header("x-xbl-contract-version", "2")
+            .send().await.map_err(|_| "profile-request")?;
+        let bytes = bounded(response, 128 * 1024).await?;
+        serde_json::from_slice(&bytes).map_err(|_| "profile-json")
+    }).await?;
+    Ok((client, authorization, account, xuid))
+}
+
 async fn lookup(tokens: &TokenManager, title_id: u32) -> Result<Value, &'static str> {
     let snapshot=tokens.user_token_snapshot().map_err(|_|"account-changed")?;
-    let (client, authorization, account) = xbox_session(tokens).await?;
-    let response = client.get("https://profile.xboxlive.com/users/me/profile/settings?settings=Gamertag")
-        .header("Authorization", &authorization).header("x-xbl-contract-version", "2")
-        .send().await.map_err(|_| "profile-request")?;
-    let bytes = bounded(response, 128 * 1024).await?;
-    let xuid = user_id(&serde_json::from_slice(&bytes).map_err(|_| "profile-json")?)?;
+    let (client, authorization, account, xuid) = player_session(tokens).await?;
     // This POST is the documented batch-read shape, never statswrite/presence.
     let body = json!({"arrangebyfield":"xuid", "groups":[{"name":"Hero","titleId":title_id.to_string()}],
         "stats":[{"name":"MinutesPlayed","titleId":title_id.to_string()}], "xuids":[xuid]});
@@ -137,6 +153,16 @@ mod tests {
         assert!(minutes(&json!({"groups":[{"titleid":"43","statlistscollection":[]}]}),"123",42).is_err());
         assert!(minutes(&json!({}),"123",42).is_err());
     }
+    #[tokio::test]
+    async fn activity_uses_session_xuid_or_validated_profile_fallback() {
+        assert_eq!(player_id(Some("123".into()), async { panic!("unexpected profile lookup") }).await.unwrap(), "123");
+        for claim in [None, Some(""), Some("0"), Some("0123"), Some("12x"), Some("18446744073709551616")] {
+            let profile = async { Ok(json!({"profileUsers":[{"id":"456"}]})) };
+            assert_eq!(player_id(claim.map(str::to_owned), profile).await.unwrap(), "456");
+        }
+        assert_eq!(player_id(None, async { Err("profile-request") }).await, Err("profile-request"));
+    }
+
     #[test]
     fn activity_binds_history_and_profile_to_single_identity() {
         assert_eq!(user_id(&json!({"profileUsers":[{"id":"123"}]})).unwrap(),"123");

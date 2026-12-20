@@ -3,7 +3,7 @@ use std::{collections::HashSet, io::{self, Read, BufRead, Write}, process::ExitC
 use serde_json::{Value, json};
 use base64::{Engine,prelude::BASE64_STANDARD_NO_PAD};
 use xodus::tokens::TokenManager;
-use super::profile::{bounded, xbox_session_identity};
+use super::profile::{bounded, xbox_session_identity, SocialTransport};
 #[path = "native_social_session.rs"]
 mod chat_session;
 
@@ -407,7 +407,7 @@ async fn people_request(tokens:&TokenManager,input:&str)->Result<Value,&'static 
     tokens.validate_user_token_snapshot(&snapshot).map_err(|_|"account-changed")?;
     Ok(json!({"schema":1,"kind":"people","account":account,"operation":input.operation,"result":result}))
 }
-async fn request(tokens: &TokenManager, mut action: Action, input:Option<&str>) -> Result<Value, &'static str> {
+async fn request(tokens: &TokenManager, mut action: Action, input:Option<&str>, transport: &mut SocialTransport) -> Result<Value, &'static str> {
     let snapshot=tokens.user_token_snapshot().map_err(|_|"account-changed")?;
     if matches!(action,Action::Party){return super::native_social_party::request(tokens,input.ok_or("party-input")?).await;}
     if matches!(action,Action::People){return people_request(tokens,input.ok_or("people-input")?).await;}
@@ -424,7 +424,7 @@ async fn request(tokens: &TokenManager, mut action: Action, input:Option<&str>) 
         let (expected, recipient, body) = send_request(value)?;
         return chat_session::send(tokens, expected, recipient, body).await;
     }
-    let (client, authorization, account, self_xuid) = xbox_session_identity(tokens).await?;
+    let (client, authorization, account, self_xuid) = transport.session(tokens, &snapshot.cache_binding()).await?;
     let self_xuid=self_xuid.filter(|s| xuid(s)).ok_or("xsts-user-id")?;
     if let Action::Profile{xuid:id}=&mut action{if id=="me"{*id=self_xuid.clone();}}
     if matches!(action,Action::ChatAuth) {
@@ -492,6 +492,7 @@ fn wire(value:&Value)->Result<(u64,Action,Option<String>),&'static str>{
 }
 async fn listen(tokens:&TokenManager)->ExitCode{
     let stdin=io::stdin();let mut input=stdin.lock();
+    let mut transport = SocialTransport::default();
     loop{
         let mut bytes=Vec::new();
         let count=match (&mut input).take(512*1024+1).read_until(b'\n',&mut bytes){Ok(n)=>n,Err(_)=>return ExitCode::FAILURE};
@@ -500,7 +501,7 @@ async fn listen(tokens:&TokenManager)->ExitCode{
         let parsed=serde_json::from_slice::<Value>(&bytes).map_err(|_|"social-wire-json").and_then(|v|wire(&v));
         let(id,action,body)=match parsed{Ok(v)=>v,Err(_)=>return ExitCode::FAILURE};
         let seconds=if matches!(action,Action::SendMessage){55}else{45};
-        let response=match tokio::time::timeout(Duration::from_secs(seconds),request(tokens,action,body.as_deref())).await{
+        let response=match tokio::time::timeout(Duration::from_secs(seconds),request(tokens,action,body.as_deref(), &mut transport)).await{
             Ok(Ok(value))=>json!({"id":id,"ok":true,"result":value}),
             error=>{let stage=match error{Ok(Err(stage))=>stage,_=>"timeout"};eprintln!("Xbox social unavailable ({stage}).");json!({"id":id,"ok":false,"stage":stage})},
         };
@@ -515,7 +516,7 @@ pub async fn run(tokens: &TokenManager, action: Action) -> ExitCode {
         match String::from_utf8(bytes){Ok(body)=>Some(body),Err(_)=>return ExitCode::FAILURE}
     }else{None};
     let seconds=if matches!(action,Action::SendMessage){55}else{45};
-    match tokio::time::timeout(Duration::from_secs(seconds),request(tokens,action,input.as_deref())).await {
+    match tokio::time::timeout(Duration::from_secs(seconds),request(tokens,action,input.as_deref(), &mut SocialTransport::default())).await {
         Ok(Ok(value)) => {println!("{value}");ExitCode::SUCCESS},
         Ok(Err(stage)) => {eprintln!("Xbox social unavailable ({stage}).");ExitCode::FAILURE},
         Err(_) => {eprintln!("Xbox social unavailable (timeout).");ExitCode::FAILURE},

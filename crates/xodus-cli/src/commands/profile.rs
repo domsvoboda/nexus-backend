@@ -79,17 +79,51 @@ pub(super) fn invalidate_social_session(tokens:&TokenManager){
 }
 
 pub(super) async fn xbox_session_for(tokens: &TokenManager, audience: &str) -> Result<(reqwest::Client, String, String, Option<String>), &'static str> {
-    xbox_session_role(tokens, audience, false).await
+    xbox_session_role(tokens, audience, false, None).await
+}
+
+// One listener owns one transport pool. No default authorization or cookies:
+// every operation still obtains and validates its own session and headers.
+#[derive(Default)]
+pub(super) struct SocialTransport(Option<(String, reqwest::Client)>);
+
+fn profile_client() -> Result<reqwest::Client, &'static str> {
+    let builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+    #[cfg(test)]
+    let builder = builder.no_proxy();
+    builder
+        .timeout(super::session::REQUEST_TIMEOUT).user_agent("xodus-nexus-profile/1").build().map_err(|_| "http-client")
+}
+
+impl SocialTransport {
+    fn client(&mut self, binding: &str) -> Result<reqwest::Client, &'static str> {
+        if let Some((current, client)) = &self.0 {
+            if current == binding { return Ok(client.clone()); }
+        }
+        self.0 = None;
+        let client = profile_client()?;
+        self.0 = Some((binding.to_owned(), client.clone()));
+        Ok(client)
+    }
+
+    pub(super) async fn session(&mut self, tokens: &TokenManager, binding: &str)
+        -> Result<(reqwest::Client, String, String, Option<String>), &'static str>
+    {
+        xbox_session_role(tokens, "http://xboxlive.com", false, Some((self.client(binding)?, binding))).await
+    }
 }
 
 /// `license` selects the Store/Game Pass account instead of the player account.
-async fn xbox_session_role(tokens: &TokenManager, audience: &str, license: bool) -> Result<(reqwest::Client, String, String, Option<String>), &'static str> {
-    let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
-        .timeout(super::session::REQUEST_TIMEOUT).user_agent("xodus-nexus-profile/1").build().map_err(|_| "http-client")?;
+async fn xbox_session_role(tokens: &TokenManager, audience: &str, license: bool, pooled: Option<(reqwest::Client, &str)>) -> Result<(reqwest::Client, String, String, Option<String>), &'static str> {
+    let (client, binding) = match pooled {
+        Some((client, binding)) => (client, Some(binding)),
+        None => (profile_client()?, None),
+    };
     let prepared = if license { super::session::prepare_license(tokens, &client).await } else { super::session::prepare(tokens, &client).await };
     let (account, device, user, snapshot) = prepared.map_err(|stage| {
         super::session::diagnostic(stage); stage
     })?;
+    if binding.is_some_and(|expected| expected != snapshot.cache_binding()) { return Err("account-changed"); }
     let cache_key=social_cache_key(&format!("{}:{}",account,snapshot.cache_binding()),&user,audience)?;
     let cached=tokens.get_cached_xsts(&cache_key).filter(|t|t.not_after>chrono::Utc::now()+chrono::Duration::seconds(60));
     if std::env::var_os("NEXUS_SOCIAL_TRACE_CACHE").is_some(){eprintln!("NEXUS_SOCIAL_CACHE_DIAGNOSTIC_V1 {}",if cached.is_some(){"hit"}else{"miss"});}
@@ -121,7 +155,7 @@ async fn xbox_session_role(tokens: &TokenManager, audience: &str, license: bool)
 
 async fn profile(tokens: &TokenManager, license: bool) -> Result<Value, &'static str> {
     let snapshot=tokens.user_token_snapshot_role(if license{xodus::tokens::AccountRole::License}else{xodus::tokens::AccountRole::Xbox}).map_err(|_|"stored-account")?;
-    let (client, authorization, account, _) = xbox_session_role(tokens, "http://xboxlive.com", license).await?;
+    let (client, authorization, account, _) = xbox_session_role(tokens, "http://xboxlive.com", license, None).await?;
     let response = client.get(PROFILE).header("Authorization", authorization)
         .header("x-xbl-contract-version", "2").send().await.map_err(|_| "profile-request")?;
     if response.status().as_u16()==401 && !license {invalidate_social_session(tokens);}
@@ -169,6 +203,46 @@ pub async fn run(tokens: &TokenManager, json_output: bool, license: bool) -> Exi
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn social_transport_reuses_connections_not_headers_and_rotates_with_session() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/fixture", listener.local_addr().unwrap());
+        let serve = async {
+            // The first three requests must share a socket. The fourth must
+            // open a new one even while the old socket is still usable.
+            let mut sockets = Vec::new();
+            for expected in [vec![Some("first"), Some("second"), None], vec![Some("other")]] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(socket);
+                for header in expected {
+                    let mut auth = Vec::new();
+                    loop {
+                        let mut line = String::new();
+                        assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                        if line == "\r\n" { break; }
+                        if let Some((name, value)) = line.split_once(':') {
+                            if name.eq_ignore_ascii_case("authorization") { auth.push(value.trim().to_owned()); }
+                            assert!(!name.eq_ignore_ascii_case("cookie"));
+                        }
+                    }
+                    assert_eq!(auth, header.into_iter().collect::<Vec<_>>());
+                    stream.get_mut().write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nSet-Cookie: fixture=unused\r\n\r\nok").await.unwrap();
+                }
+                sockets.push(stream);
+            }
+        };
+        let send = async {
+            let mut pool = SocialTransport::default();
+            for (binding, auth) in [("a", Some("first")), ("a", Some("second")), ("a", None), ("b", Some("other"))] {
+                let mut request = pool.client(binding).unwrap().get(&url);
+                if let Some(value) = auth { request = request.header("Authorization", value); }
+                assert_eq!(bounded(request.send().await.unwrap(), 16).await.unwrap(), b"ok");
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(serve, send); }).await.unwrap();
+    }
+
     #[test]fn social_memory_cache_is_separate_for_accounts_sessions_and_audiences_and_can_be_invalidated(){
         let mut user=xodus::models::secrets::LegacyToken{key_name:None,token:"synthetic-credential".into(),binary_secret:None,tpm_key:None,
             lifetime:soap::Timestamp{id:None,created:"2026-01-01T00:00:00Z".into(),expires:"2099-01-01T00:00:00Z".into()}};

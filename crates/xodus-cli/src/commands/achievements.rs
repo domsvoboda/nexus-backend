@@ -2,7 +2,7 @@
 use std::{collections::HashSet, process::ExitCode, time::Duration};
 use serde_json::{Value, json};
 use xodus::tokens::TokenManager;
-use super::profile::{bounded, xbox_session};
+use super::{game_activity::player_session, profile::bounded};
 
 fn short(value: &Value, limit: usize) -> Option<String> {
     let s = value.as_str()?;
@@ -151,13 +151,7 @@ fn achievements_request(
 
 async fn lookup(tokens: &TokenManager, title: u32, locale: &str) -> Result<Value, &'static str> {
     let snapshot=tokens.user_token_snapshot().map_err(|_|"account-changed")?;
-    let (client,authorization,account) = xbox_session(tokens).await?;
-    let response = client.get("https://profile.xboxlive.com/users/me/profile/settings?settings=Gamertag")
-        .header("Authorization",&authorization).header("x-xbl-contract-version","2")
-        .send().await.map_err(|_| "profile-request")?;
-    let profile: Value = serde_json::from_slice(&bounded(response,128*1024).await?).map_err(|_| "profile-json")?;
-    let users = profile["profileUsers"].as_array().filter(|v| v.len() == 1).ok_or("profile-count")?;
-    let xuid = users[0]["id"].as_str().filter(|s| !s.is_empty() && s.len() <= 20 && s.bytes().all(|c| c.is_ascii_digit()) && s.parse::<u64>().is_ok_and(|n| n>0)).ok_or("profile-id")?;
+    let (client,authorization,account,xuid) = player_session(tokens).await?;
     let mut items = Vec::new(); let mut token: Option<String> = None; let mut seen = HashSet::new(); let mut ids = HashSet::new(); let mut partial = false;
     for index in 0..10 {
         let mut url = reqwest::Url::parse(&format!("https://achievements.xboxlive.com/users/xuid({xuid})/achievements")).map_err(|_| "request-url")?;
