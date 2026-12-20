@@ -210,12 +210,12 @@ async fn read_pages(client: &reqwest::Client, ticket: &str, account: &str, marke
             let window = Duration::from_secs(if matches!(scope, Scope::PcGamePass) { 8 } else { 4 });
             let until = (deadline - Duration::from_secs(1)).min(Instant::now() + window);
             if Instant::now() < until && !matches!(scope, Scope::Products(ids) if ids.is_empty()) {
-                match tokio::time::timeout_at(until, enrich(&all, client, ticket, market, scope, &check_session)).await {
-                    Ok(Ok(extra)) => all.merge_bulk(extra),
-                    Ok(Err(stage)) => diagnostic(stage, 0, 0),
-                    Err(_) => diagnostic("entitlements-bulk-timeout", 0, 0),
-                }
+                let extra = enrich(&all, client, ticket, market, scope, &check_session, until).await;
                 check_session()?;
+                match extra {
+                    Ok(extra) => all.merge_bulk(extra),
+                    Err(stage) => diagnostic(stage, 0, 0),
+                }
             }
             for (reason, count) in &all.reasons { diagnostic(reason, 0, *count); }
             diagnostic(if all.skipped > 0 { "partial" } else { "complete" }, 0, all.skipped);
@@ -228,18 +228,22 @@ async fn read_pages(client: &reqwest::Client, ticket: &str, account: &str, marke
 }
 
 async fn enrich(all: &Entitlements, client: &reqwest::Client, ticket: &str, market: &str,
-    scope: Scope<'_>, check_session: impl Fn() -> Result<(), &'static str>,
+    scope: Scope<'_>, check_session: impl Fn() -> Result<(), &'static str>, until: Instant,
 ) -> Result<Entitlements, &'static str> {
     let catalogue;
     let ids = match scope {
         Scope::Products(ids) => ids,
         Scope::PcGamePass => {
-            let (membership, _) = match super::subscription::read_membership(client, ticket, &check_session).await {
+            let membership = tokio::time::timeout_at(until,
+                super::subscription::read_membership(client, ticket, &check_session))
+                .await.map_err(|_| "entitlements-bulk-timeout")?;
+            let (membership, _) = match membership {
                 Err("membership-unverified") => return Ok(Entitlements::default()),
                 result => result?,
             };
             let Some(context) = pc_catalog_context(&membership) else { return Ok(Entitlements::default()) };
-            catalogue = read_pc_catalog(client, market, context).await?;
+            catalogue = tokio::time::timeout_at(until, read_pc_catalog(client, market, context))
+                .await.map_err(|_| "entitlements-bulk-timeout")??;
             &catalogue
         }
     };
@@ -250,15 +254,35 @@ async fn enrich(all: &Entitlements, client: &reqwest::Client, ticket: &str, mark
         let reply = read_bulk(client, ticket, market, &ids).await;
         (ids, reply)
     }).buffer_unordered(3);
+    Ok(collect_bulk(requests, &missing, until).await)
+}
+
+async fn collect_bulk<'a>(
+    requests: impl stream::Stream<Item = (BTreeSet<&'a str>, Result<Value, &'static str>)>,
+    missing: &[&'a str], until: Instant,
+) -> Entitlements {
     futures_util::pin_mut!(requests);
+    let mut pending: HashSet<_> = missing.iter().copied().collect();
     let mut extra = Entitlements::default();
-    while let Some((ids, result)) = requests.next().await {
+    loop {
+        let (ids, result) = match tokio::time::timeout_at(until, requests.next()).await {
+            Ok(Some(batch)) => batch,
+            Ok(None) => break,
+            Err(_) => {
+                diagnostic("entitlements-bulk-timeout", 0, 0);
+                // Failed batches are unresolved too. Never retain their dependents on timeout.
+                extra.rejected.extend(pending.into_iter().map(str::to_owned));
+                break;
+            }
+        };
         match result.and_then(|reply| add_bulk(&mut extra, &ids, &reply)) {
-            Ok(()) => (),
+            Ok(()) => {
+                for id in &ids { pending.remove(id); }
+            }
             Err(stage) => diagnostic(stage, 0, 0),
         }
     }
-    Ok(extra)
+    extra
 }
 
 fn pc_catalog_context(membership: &Value) -> Option<&'static str> {
@@ -418,6 +442,39 @@ mod tests {
     const C: &str = "9CCCCCCCCCCC";
     fn valid() -> Value {
         json!({"status":"Active","isTrial":false,"sharingSource":"None","endDate":"2099-01-01T00:00:00Z"})
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bulk_timeout_preserves_independent_rows_but_not_pending_parents_or_foreign_rows() {
+        let mut child = valid();
+        child["satisfiedByProductId"] = B.into();
+        let batch = (BTreeSet::from([A, C]), Ok(page(vec![(A, child), (B, valid()), (C, valid())])));
+        let replies = stream::iter([batch]).chain(stream::pending());
+        let until = Instant::now() + Duration::from_secs(8);
+        let extra = collect_bulk(replies, &[A, B, C], until).await;
+        assert_eq!(Instant::now(), until);
+        let mut feed = Entitlements::default();
+        feed.merge_bulk(extra);
+        assert_eq!(feed.entries.keys().map(String::as_str).collect::<Vec<_>>(), vec![C]);
+        assert_eq!(feed.skipped, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bulk_timeout_quarantines_dependents_of_failed_batches_too() {
+        let stalled = "9DDDDDDDDDDD";
+        for failure in [Err("entitlements-bulk-http"), Ok(json!({"entitlements":null}))] {
+            let mut child = valid();
+            child["satisfiedByProductId"] = B.into();
+            let replies = stream::iter([
+                (BTreeSet::from([A, C]), Ok(page(vec![(A, child), (C, valid())]))),
+                (BTreeSet::from([B]), failure),
+            ]).chain(stream::pending());
+            let until = Instant::now() + Duration::from_secs(8);
+            let extra = collect_bulk(replies, &[A, B, C, stalled], until).await;
+            let mut feed = Entitlements::default();
+            feed.merge_bulk(extra);
+            assert_eq!(feed.entries.keys().map(String::as_str).collect::<Vec<_>>(), vec![C]);
+        }
     }
 
     #[test]
