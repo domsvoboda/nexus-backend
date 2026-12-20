@@ -733,7 +733,9 @@ where
                         progress,
                         Some(pause),
                         offset,
-                        |position| journal.lock().unwrap().checkpoint(&job.name, position),
+                        failure::intermediate_checkpoint(job.content.length, |position| {
+                            journal.lock().unwrap().checkpoint(&job.name, position)
+                        }),
                     )
                     .await?;
             }

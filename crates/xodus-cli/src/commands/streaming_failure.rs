@@ -24,6 +24,14 @@ where
         result = operation => result,
     }
 }
+// The HTTP reader can report EOF both at a periodic boundary and on return.
+// Only settle may commit the final offset, after successful completion and flush.
+pub(super) fn intermediate_checkpoint(
+    length: u64, mut save: impl FnMut(u64) -> std::io::Result<()>,
+) -> impl FnMut(u64) -> std::io::Result<()> {
+    move |position| if position == length { Ok(()) } else { save(position) }
+}
+
 pub(super) async fn settle<W: AsyncWrite + Unpin>(
     out: &mut W,
     result: Result<(), Error>,
@@ -69,6 +77,22 @@ mod tests {
         Arc,
         atomic::{AtomicBool, Ordering},
     };
+    #[tokio::test]
+    async fn streaming_http_commits_eof_once_and_only_after_success() {
+        for success in [true, false] {
+            let mut offsets = Vec::new();
+            let end = 64 * 1024 * 1024;
+            {
+                let mut progress = intermediate_checkpoint(end, |offset| { offsets.push(offset); Ok(()) });
+                for position in [4096, end / 2, end, end] { progress(position).unwrap(); }
+            }
+            let result = if success { Ok(()) } else { Err(cancelled()) };
+            let settled = settle(&mut tokio::io::sink(), result, || { offsets.push(end); Ok(()) }).await;
+            assert_eq!(settled.is_ok(), success);
+            assert_eq!(offsets, if success { vec![4096, end / 2, end] } else { vec![4096, end / 2] });
+        }
+    }
+
     #[tokio::test]
     async fn streaming_failure_cancels_and_settles_parallel_workers_without_completing_failed_jobs()
     {
