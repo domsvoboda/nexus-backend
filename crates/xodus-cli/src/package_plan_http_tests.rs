@@ -70,6 +70,53 @@ async fn premium_http_only_reads_declared_bundle_members() {
 }
 
 #[tokio::test]
+async fn bundle_siblings_overlap_with_a_four_request_limit_and_no_duplicate_fetch() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/products", server.local_addr().unwrap());
+    let accept = async || {
+        let (mut socket, _) = server.accept().await.unwrap();
+        let mut reader = tokio::io::BufReader::new(&mut socket);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        let id = line.strip_prefix("GET /products/").unwrap().split('?').next().unwrap().to_owned();
+        loop {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" { break; }
+        }
+        (id, socket)
+    };
+    let reply = async |mut socket: tokio::net::TcpStream, product: Value| {
+        let body = json!({"Product":product}).to_string();
+        socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+    };
+    let serve = async {
+        let (id, socket) = accept().await;
+        assert_eq!(id, ROOT);
+        let ids = (1..=5).map(|i|format!("9{i:011}")).collect::<Vec<_>>();
+        reply(socket, bundle(ROOT, ids.clone())).await;
+        let mut waiting = Vec::new();
+        for _ in 0..4 { waiting.push(accept().await); }
+        assert!(tokio::time::timeout(Duration::from_millis(50), accept()).await.is_err());
+        let mut seen = HashSet::new();
+        for (id, socket) in waiting {
+            assert!(seen.insert(id.clone()));
+            reply(socket, bundle(&id, vec![ids[4].clone()])).await;
+        }
+        let (id, socket) = accept().await;
+        assert_eq!(id, ids[4]);
+        assert!(seen.insert(id.clone()));
+        reply(socket, game(&id)).await;
+    };
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let (plan, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(resolve_from(&client, ROOT, "US", &endpoint), serve)
+    }).await.unwrap();
+    assert_eq!(plan.unwrap().select(None).unwrap(), CID);
+}
+
+#[tokio::test]
 async fn premium_http_reports_exact_status_without_exposing_response_body() {
     for status in [400,401,403,404,410,429,500,503] {
         let (endpoint,requests,worker) = server(BTreeMap::from([(ROOT.into(),(status,json!({"private":"synthetic-response-body-must-not-be-disclosed"})))]),1);

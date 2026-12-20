@@ -1,5 +1,6 @@
 //! Public Store metadata only. A plan is not an entitlement or a download URL.
 use std::collections::{BTreeMap, HashSet};
+use futures_util::{stream, StreamExt};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -186,29 +187,45 @@ async fn resolve_from(client: &reqwest::Client, root: &str, market: &str, catalo
     if !product_id(root) || !(market.len() == 2 && market.bytes().all(|c| c.is_ascii_uppercase())) {
         return Err("Invalid Store product or market".into());
     }
+    let fetch_product = |id: String| async move {
+        let response = client.get(format!("{catalog}/{id}?market={market}&languages=en,neutral"))
+            .timeout(std::time::Duration::from_secs(10)).send().await
+            .map_err(|_| format!("Store metadata request failed for product {id} (market {market})"))?;
+        if !response.status().is_success() {
+            return Err(format!("Store metadata returned HTTP {} for product {id} (market {market})", response.status().as_u16()));
+        }
+        let mut response = response;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| "Store metadata read failed")? {
+            if bytes.len() + chunk.len() > 4_000_000 { return Err("Store metadata is too large".into()); }
+            bytes.extend_from_slice(&chunk);
+        }
+        let mut document: Value = serde_json::from_slice(&bytes).map_err(|_| "Invalid Store metadata")?;
+        let product = document.get_mut("Product").map(Value::take).ok_or("Invalid Store metadata")?;
+        let (_, children) = inspect(&product, &id)?;
+        Ok((id, product, children))
+    };
     let fetch = async {
-        let mut pending = vec![(root.to_string(), 0)];
+        let mut pending = vec![root.to_string()];
+        let mut scheduled = HashSet::from([root.to_string()]);
         let mut products = BTreeMap::new();
-        while let Some((id, depth)) = pending.pop() {
-            if products.contains_key(&id) { continue }
-            if depth > MAX_DEPTH || products.len() >= MAX_PRODUCTS { return Err("Store bundle exceeds resolver limits".into()); }
-            let response = client.get(format!("{catalog}/{id}?market={market}&languages=en,neutral"))
-                .timeout(std::time::Duration::from_secs(10)).send().await
-                .map_err(|_| format!("Store metadata request failed for product {id} (market {market})"))?;
-            if !response.status().is_success() {
-                return Err(format!("Store metadata returned HTTP {} for product {id} (market {market})", response.status().as_u16()));
+        for depth in 0..=MAX_DEPTH {
+            // Only declared children enter the next wave. Keep result order deterministic.
+            let wave = stream::iter(std::mem::take(&mut pending)).map(fetch_product).buffered(4);
+            futures_util::pin_mut!(wave);
+            while let Some(result) = wave.next().await {
+                let (id, product, children) = result?;
+                for child in children {
+                    if scheduled.insert(child.clone()) {
+                        if depth == MAX_DEPTH || scheduled.len() > MAX_PRODUCTS {
+                            return Err("Store bundle exceeds resolver limits".into());
+                        }
+                        pending.push(child);
+                    }
+                }
+                products.insert(id, product);
             }
-            let mut response = response;
-            let mut bytes = Vec::new();
-            while let Some(chunk) = response.chunk().await.map_err(|_| "Store metadata read failed")? {
-                if bytes.len() + chunk.len() > 4_000_000 { return Err("Store metadata is too large".into()); }
-                bytes.extend_from_slice(&chunk);
-            }
-            let document: Value = serde_json::from_slice(&bytes).map_err(|_| "Invalid Store metadata")?;
-            let product = document["Product"].clone();
-            let (_, children) = inspect(&product, &id)?;
-            for child in children { pending.push((child, depth + 1)); }
-            products.insert(id, product);
+            if pending.is_empty() { break; }
         }
         from_products(root, &products)
     };
