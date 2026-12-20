@@ -65,8 +65,9 @@ pub(super) async fn run<I, F, Fut>(
     Fut: Future<Output = ()>,
 {
     let mut active = FuturesUnordered::new();
+    let fixed = fixed.filter(|&limit| limit != 0);
     let mut window = Window {
-        limit: fixed.unwrap_or(4).max(1),
+        limit: fixed.unwrap_or(4),
         previous_rate: None,
         cooldown: 0,
     };
@@ -164,7 +165,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn streaming_schedule_respects_manual_limits_and_drains_all_jobs() {
-        for fixed in [None, Some(1), Some(4), Some(9)] {
+        for fixed in [None, Some(0), Some(1), Some(4), Some(9)] {
             let signals = Signals::default();
             let active = Cell::new(0);
             let peak = Cell::new(0);
@@ -180,7 +181,7 @@ mod tests {
             .await;
             assert_eq!(done.get(), 100);
             assert_eq!(active.get(), 0);
-            if let Some(n) = fixed {
+            if let Some(n @ 1..) = fixed {
                 assert_eq!(peak.get(), n);
             } else {
                 assert!((8..=32).contains(&peak.get()));
