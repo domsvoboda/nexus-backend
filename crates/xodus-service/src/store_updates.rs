@@ -36,8 +36,12 @@ async fn check(context: &SimpleContext, request: Request) -> Result<String, Erro
     let device = context.device_token.clone().ok_or(DENIED)?;
     let snapshot=context.tokens().user_token_snapshot_role(xodus::tokens::AccountRole::License).map_err(|_|DENIED)?;
     let Token::Legacy(user)=snapshot.token() else{return Err(DENIED.into())};
-    let latest = store_update::latest(&context.client, &request.product_id, &request.installed_version, device, user,
-        || context.tokens().validate_user_token_snapshot(&snapshot).is_ok()).await?;
+    let current = || context.tokens().validate_user_token_snapshot(&snapshot).is_ok();
+    let latest = if let Some(batch) = &context.update_batch {
+        batch.latest(&context.client, &request.product_id, &request.installed_version, device, &snapshot, current).await?
+    } else {
+        store_update::latest(&context.client, &request.product_id, &request.installed_version, device, user, current).await?
+    };
     compare(&request.installed_version, &latest)
         .map_err(|hr| Error::new(hr, "version-comparison", &latest))?;
     Ok(latest)

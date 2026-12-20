@@ -12,6 +12,7 @@ pub struct SimpleContext {
     pub client: reqwest::Client,
     pub device_token: Option<LegacyToken>,
     tokens: Arc<TokenManager>,
+    pub(crate) update_batch: Option<Arc<xodus::api::store_update::UpdateBatch>>,
     store_user_id_binding: Option<String>,
 }
 
@@ -29,6 +30,8 @@ impl SimpleContext {
         Self {
             client,
             device_token: Some(device_token),
+            update_batch: (std::env::var_os("NEXUS_UPDATE_BATCH").as_deref()==Some(std::ffi::OsStr::new("1")))
+                .then(|| Arc::new(Default::default())),
             tokens,
             store_user_id_binding,
         }
