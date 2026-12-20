@@ -110,6 +110,18 @@
       "approvedBy": "domsvoboda",
       "realGameTest": true,
       "evidence": "Human authorized release after reviewing the release notes. The exact Actions candidate archive, source archive, manifest, and checksums were verified. The exact x86-64 backend and Launcher 0.6.3 reached the Redfall title menu and exited cleanly on both exact runtime candidates in isolated copy-on-write sessions with cloud saves disabled and unchanged host canaries. No online or cloud gameplay was tested."
+    },
+    {
+      "kind": "backend",
+      "repository": "domsvoboda/nexus-backend",
+      "runId": "50629964164",
+      "commit": "3ad012c8fce16fc3941c8942af362b34b87a1de9",
+      "manifestSha256": "658891e4a9ccd9f7d466750d8f619d3b0c4f17a7d49fddca2f8ace1200ab8c43",
+      "notesSha256": "5609a1b2634b222b8b83c662a63b2a6106486b3010e8542a5a8cfbd9a8cfa75a",
+      "approved": true,
+      "approvedBy": "domsvoboda",
+      "realGameTest": false,
+      "evidence": "Explicit maintainer approval to publish these verified Actions artifacts. The exact Backend 0.2.24 and Launcher 0.6.4 candidates were tested together in an isolated signed-in session with account and library access. The six successful runtime game checks used Backend 0.2.23, not this backend. No game or cloud validation is claimed for 0.2.24."
     }
   ]
 }
