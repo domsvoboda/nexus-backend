@@ -103,7 +103,8 @@ test('ordinary CI always runs source and account-free native checks, never packa
   const workflow=await fs.readFile(workflowPath,'utf8');
   assert.deepEqual([...MODES],['full','source-only']);
   assert.match(workflow,/pull_request:\n    branches: \[develop, main\]/);
-  assert.match(workflow,/push:\n    branches: \[develop, main\]/);
+  assert.match(workflow,/push:\n    branches: \[main\]\npermissions:/);
+  assert.ok(workflow.includes("cancel-in-progress: ${{ startsWith(github.ref, 'refs/pull/') }}"));
   assert.match(workflow,/node scripts\/ci\/source-check-plan\.mjs --run-contracts full/);
   assert.match(workflow,/node scripts\/test-backend\.mjs/);
   assert.doesNotMatch(workflow,/\bif:|github\.event|GITHUB_EVENT|\[source-only\]|\[skip ci\]|--detect-mode|scripts\/build-backend\.mjs|upload-artifact/);
